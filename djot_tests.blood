@@ -1,0 +1,583 @@
+/// Comprehensive Djot conformance & unit test suite (ported from `hellux/jotdown`
+/// and John MacFarlane's Djot specification).
+namespace djot
+
+// ---------------------------------------------------------------------------
+// 1. Attributes parser tests (ported from `jotdown/tests/attr.rs` & `attributes.test`)
+// ---------------------------------------------------------------------------
+
+test "attr: empty and whitespace" {
+    let a1: Attributes = parse_attributes("{}")?
+    assert a1.is_empty()
+    assert a1.unique_pairs().is_empty()
+
+    let a2: Attributes = parse_attributes("{ \n }")?
+    assert a2.is_empty()
+    assert a2.unique_pairs().is_empty()
+}
+
+test "attr: class, id, accumulation and last-wins" {
+    let a1: Attributes = parse_attributes("{.some_class #some_id}")?
+    assert a1.len() == 2u64
+    assert a1.get_value("class") == .Some("some_class")
+    assert a1.get_value("id") == .Some("some_id")
+    assert a1.contains_key("class")
+    assert a1.contains_key("id")
+    assert !a1.contains_key("missing")
+
+    let a2: Attributes = parse_attributes("{.a #a class=b #b .c}")?
+    assert a2.get_value("class") == .Some("a b c")
+    assert a2.get_value("id") == .Some("b")
+
+    // Source order vs canonical order (`id`, `class`, rest).
+    let src_pairs: Vec<AttributePair> = a2.unique_pairs()
+    assert src_pairs.len() == 2u64
+    assert src_pairs[0u64] == AttributePair { key: "class", value: "a b c" }
+    assert src_pairs[1u64] == AttributePair { key: "id", value: "b" }
+
+    let can_pairs: Vec<AttributePair> = a2.canonical_pairs()
+    assert can_pairs.len() == 2u64
+    assert can_pairs[0u64] == AttributePair { key: "id", value: "b" }
+    assert can_pairs[1u64] == AttributePair { key: "class", value: "a b c" }
+
+    let a3: Attributes = parse_attributes("{#a id=b}")?
+    assert a3.get_value("id") == .Some("b")
+    let a4: Attributes = parse_attributes("{id=a #b}")?
+    assert a4.get_value("id") == .Some("b")
+    let a5: Attributes = parse_attributes("{x=a x=b}")?
+    assert a5.get_value("x") == .Some("b")
+}
+
+test "attr: unquoted, quoted, unicode, multiline values and consecutive sets" {
+    let a1: Attributes = parse_attributes("{attr0=val0 attr1=val1}")?
+    assert a1.get_value("attr0") == .Some("val0")
+    assert a1.get_value("attr1") == .Some("val1")
+
+    let a2: Attributes = parse_attributes("{#id .class style=\"color:red\" a=\"б\"}")?
+    assert a2.get_value("id") == .Some("id")
+    assert a2.get_value("class") == .Some("class")
+    assert a2.get_value("style") == .Some("color:red")
+    assert a2.get_value("a") == .Some("б")
+
+    let a3: Attributes = parse_attributes("{attr0=\"abc\ndef\"}")?
+    assert a3.get_value("attr0") == .Some("abc def")
+
+    let a4: Attributes = parse_attributes("{.a}{.b}{k=v}")?
+    assert a4.get_value("class") == .Some("a b")
+    assert a4.get_value("k") == .Some("v")
+}
+
+test "attr: comments single-line and multiline" {
+    let a1: Attributes = parse_attributes("{%}")?
+    assert a1.len() == 1u64
+    assert a1.unique_pairs().is_empty()
+
+    let a2: Attributes = parse_attributes("{%%}")?
+    assert a2.len() == 1u64
+    assert a2.unique_pairs().is_empty()
+
+    let a3: Attributes = parse_attributes("{ .some_class % #some_id }")?
+    assert a3.get_value("class") == .Some("some_class")
+    assert a3.get_value("id") == .None
+
+    let a4: Attributes = parse_attributes("{ .some_class % abc % #some_id}")?
+    assert a4.get_value("class") == .Some("some_class")
+    assert a4.get_value("id") == .Some("some_id")
+
+    let a5: Attributes = parse_attributes("{%a\nb%}")?
+    assert a5.len() == 1u64
+    assert a5.entries[0u64].raw == "a\nb"
+
+    let a6: Attributes = parse_attributes("{%\nb\n%}")?
+    assert a6.entries[0u64].raw == "\nb\n"
+}
+
+test "attr: backslash escapes inside quoted values" {
+    let a1: Attributes = parse_attributes("{attr=\"with escaped \\~ char\"}")?
+    assert a1.get_value("attr") == .Some("with escaped ~ char")
+
+    let a2: Attributes = parse_attributes("{key=\"quotes \\\" should be escaped\"}")?
+    assert a2.get_value("key") == .Some("quotes \" should be escaped")
+
+    let a3: Attributes = parse_attributes("{attr=\"\\\\escaped backslash at start\"}")?
+    assert a3.get_value("attr") == .Some("\\escaped backslash at start")
+
+    let a4: Attributes = parse_attributes("{attr=\"with\\\\backslash\"}")?
+    assert a4.get_value("attr") == .Some("with\\backslash")
+
+    let a5: Attributes = parse_attributes("{attr=\"with many backslashes\\\\\\\\\"}")?
+    assert a5.get_value("attr") == .Some("with many backslashes\\\\")
+
+    let a6: Attributes = parse_attributes("{attr=\"do not \\escape\"}")?
+    assert a6.get_value("attr") == .Some("do not \\escape")
+}
+
+test "attr: invalid inputs report exact error positions" {
+    let e0: u64 = try { let _ = parse_attributes("")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e0 == 0u64
+
+    let e1: u64 = try { let _ = parse_attributes("{.a")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e1 == 3u64
+
+    let e2: u64 = try { let _ = parse_attributes(" {.a}")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e2 == 0u64
+
+    let e3: u64 = try { let _ = parse_attributes("{.a invalid}")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e3 == 11u64
+
+    let e4: u64 = try { let _ = parse_attributes("{.a.}")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e4 == 3u64
+
+    let e5: u64 = try { let _ = parse_attributes("{a=&}")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e5 == 3u64
+
+    let e6: u64 = try { let _ = parse_attributes("{.a}x")?; 999u64 } catch { AttrError { pos } => pos }
+    assert e6 == 4u64
+}
+
+test "html: attributes canonical vs jotdown order and div class merging" {
+    let src: str = "word{.a #a class=b #b .c}\n"
+    assert render_html(src) == "<p><span id=\"b\" class=\"a b c\">word</span></p>\n"
+    assert render_html_with_options(src, ParseOptions.default(), HtmlOptions.jotdown_compat())
+        == "<p><span class=\"a b c\" id=\"b\">word</span></p>\n"
+
+    let div_src: str = "{.a}\n::: b\n:::\n"
+    assert render_html(div_src) == "<div class=\"a b\">\n</div>\n"
+
+    assert render_html("a{.-}\na{.0}\na{.:}\na{._}\na{.a}\n")
+        == "<p><span class=\"-\">a</span>\n<span class=\"0\">a</span>\n<span class=\":\">a</span>\n<span class=\"_\">a</span>\n<span class=\"a\">a</span></p>\n"
+
+    assert render_html("a{a=a}\na{a.a}\na{a#a}\n")
+        == "<p><span a=\"a\">a</span>\na{a.a}\na{a#a}</p>\n"
+
+    assert render_html("a{a=aa}\na{a=:a}\na{a=?a}\na{a=\"?a\"}\n")
+        == "<p><span a=\"aa\">a</span>\n<span a=\":a\">a</span>\na{a=?a}\n<span a=\"?a\">a</span></p>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Headings, sections, auto-ID deduplication, implicit heading refs
+// ---------------------------------------------------------------------------
+
+test "html: headings levels 1..6, nested sections, wrap_sections toggle" {
+    let src: str = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n"
+    let html: str = render_html(src)
+    assert html == "<section id=\"One\">\n<h1>One</h1>\n<section id=\"Two\">\n<h2>Two</h2>\n<section id=\"Three\">\n<h3>Three</h3>\n<section id=\"Four\">\n<h4>Four</h4>\n<section id=\"Five\">\n<h5>Five</h5>\n<section id=\"Six\">\n<h6>Six</h6>\n</section>\n</section>\n</section>\n</section>\n</section>\n</section>\n"
+
+    let no_sec_opts: HtmlOptions = HtmlOptions { wrap_sections: false, ..HtmlOptions.default() }
+    let flat_html: str = render_html_with_options(src, ParseOptions.default(), no_sec_opts)
+    assert flat_html == "<h1 id=\"One\">One</h1>\n<h2 id=\"Two\">Two</h2>\n<h3 id=\"Three\">Three</h3>\n<h4 id=\"Four\">Four</h4>\n<h5 id=\"Five\">Five</h5>\n<h6 id=\"Six\">Six</h6>\n"
+}
+
+test "html: heading auto-id deduplication and edge cases from headings.test" {
+    let dup: str = "# Foo\n\n# Foo\n\n# Foo\n"
+    assert render_html(dup) == "<section id=\"Foo\">\n<h1>Foo</h1>\n</section>\n<section id=\"Foo-1\">\n<h1>Foo</h1>\n</section>\n<section id=\"Foo-2\">\n<h1>Foo</h1>\n</section>\n"
+
+    assert render_html("#   #\n") == "<section id=\"s-1\">\n<h1>#</h1>\n</section>\n"
+    assert render_html("#\n        #  #\n") == "<section id=\"s-1\">\n<h1>#</h1>\n</section>\n"
+    assert render_html("#\n#\n") == "<section id=\"s-1\">\n<h1></h1>\n</section>\n"
+    assert render_html("#\n##a\n") == "<section id=\"a\">\n<h1>##a</h1>\n</section>\n"
+    assert render_html("#\n## a\n") == "<section id=\"s-1\">\n<h1></h1>\n<section id=\"a\">\n<h2>a</h2>\n</section>\n</section>\n"
+
+    // Heading attribute attaches to <section> by default, or to <h1> when wrap_sections=false.
+    let attr_h: str = "{.hero #intro}\n# Welcome\n"
+    assert render_html(attr_h) == "<section id=\"intro\" class=\"hero\">\n<h1>Welcome</h1>\n</section>\n"
+    let no_sec: HtmlOptions = HtmlOptions { wrap_sections: false, ..HtmlOptions.default() }
+    assert render_html_with_options(attr_h, ParseOptions.default(), no_sec)
+        == "<h1 id=\"intro\" class=\"hero\">Welcome</h1>\n"
+}
+
+test "html: implicit heading reference links" {
+    let src: str = "A [link][Some Section] and [Other Section][].\n\n# Some Section\n\n# Other Section\n"
+    let html: str = render_html(src)
+    assert html == "<p>A <a href=\"#Some-Section\">link</a> and <a href=\"#Other-Section\">Other Section</a>.</p>\n<section id=\"Some-Section\">\n<h1>Some Section</h1>\n</section>\n<section id=\"Other-Section\">\n<h1>Other Section</h1>\n</section>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Thematic breaks, blockquotes, fenced code, raw blocks, divs
+// ---------------------------------------------------------------------------
+
+test "html: thematic breaks ---, ***, ___ and attributes" {
+    assert render_html("para0\n\n * * * *\npara1\n\n{.c}\n----\n\n___\n")
+        == "<p>para0</p>\n<hr>\n<p>para1</p>\n<hr class=\"c\">\n<hr>\n"
+}
+
+test "html: blockquotes with code blocks and nested lists" {
+    let q1: str = "> ```\n>\n> 123\n>    456\n> ```\n"
+    assert render_html(q1) == "<blockquote>\n<pre><code>\n123\n   456\n</code></pre>\n</blockquote>\n"
+
+    let q2: str = ">  ```\n>\n> 123\n>    456\n> ```\n"
+    assert render_html(q2) == "<blockquote>\n<pre><code>\n123\n  456\n</code></pre>\n</blockquote>\n"
+
+    let q3: str = "> - a\n>\n>  - b\n"
+    assert render_html(q3) == "<blockquote>\n<ul>\n<li>\na\n<ul>\n<li>\nb\n</li>\n</ul>\n</li>\n</ul>\n</blockquote>\n"
+}
+
+test "html: fenced code blocks, tilde fences, raw html blocks, and divs" {
+    let code: str = "```blood\nlet x = \"<tag>&\"\n```\n"
+    assert render_html(code) == "<pre><code class=\"language-blood\">let x = \"&lt;tag&gt;&amp;\"\n</code></pre>\n"
+
+    let tilde: str = "~~~rust\nfn main() {}\n~~~~\n"
+    assert render_html(tilde) == "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
+
+    let raw_src: str = "```=html\n<tag1>\n<tag2>\n```\n\nparagraph\n\n```=html\n</tag2>\n</tag1>\n```\n"
+    assert render_html(raw_src) == "<tag1>\n<tag2>\n<p>paragraph</p>\n</tag2>\n</tag1>\n"
+
+    // Safe mode suppresses raw =html blocks.
+    assert render_html_with_options(raw_src, ParseOptions.default(), HtmlOptions.safe())
+        == "\n<p>paragraph</p>\n\n"
+
+    // Non-HTML raw block is ignored by HTML renderer.
+    assert render_html("```=latex\n\\textbf{hi}\n```\n\nok\n") == "\n<p>ok</p>\n"
+
+    // Fenced div containing fenced code block with `:::` inside does not prematurely close div.
+    let div_code: str = "::: note\n```text\n:::\n```\n:::\n"
+    assert render_html(div_code) == "<div class=\"note\">\n<pre><code class=\"language-text\">:::\n</code></pre>\n</div>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Lists: bullet, ordered, roman/alpha, task, description, tight vs loose
+// ---------------------------------------------------------------------------
+
+test "html: bullet lists tight vs loose" {
+    let tight: str = "- a\n- b\n"
+    assert render_html(tight) == "<ul>\n<li>\na\n</li>\n<li>\nb\n</li>\n</ul>\n"
+
+    let loose: str = "- a\n\n- b\n"
+    assert render_html(loose) == "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n"
+
+    // Trailing blank line after list does NOT make it loose.
+    let trailing: str = "1. item\n\npara\n"
+    assert render_html(trailing) == "<ol>\n<li>\nitem\n</li>\n</ol>\n<p>para</p>\n"
+}
+
+test "html: ordered lists numbering styles, roman numerals and disambiguation" {
+    assert render_html("word. Continuing paragraph.\n") == "<p>word. Continuing paragraph.</p>\n"
+
+    let alpha: str = "A) first\nB) second\nC) third\nD) fourth\nE) fifth\n"
+    assert render_html(alpha) == "<ol type=\"A\">\n<li>\nfirst\n</li>\n<li>\nsecond\n</li>\n<li>\nthird\n</li>\n<li>\nfourth\n</li>\n<li>\nfifth\n</li>\n</ol>\n"
+
+    let roman: str = "mdclxvi) 1666\nmdclxvii) 1667\nMDCLXVIII) 1668\nMDCLXVIX) 1669\n"
+    assert render_html(roman) == "<ol start=\"1666\" type=\"i\">\n<li>\n1666\n</li>\n<li>\n1667\n</li>\n</ol>\n<ol start=\"1668\" type=\"I\">\n<li>\n1668\n</li>\n<li>\n1669\n</li>\n</ol>\n"
+
+    let disambig: str = "i. a\nj. b\n\ni. a\nj) d\n"
+    assert render_html(disambig) == "<ol start=\"9\" type=\"a\">\n<li>\na\n</li>\n<li>\nb\n</li>\n</ol>\n<ol type=\"i\">\n<li>\na\n</li>\n</ol>\n<ol start=\"10\" type=\"a\">\n<li>\nd\n</li>\n</ol>\n"
+
+    let paren_paren: str = "(3) third\n(4) fourth\n"
+    assert render_html(paren_paren) == "<ol start=\"3\">\n<li>\nthird\n</li>\n<li>\nfourth\n</li>\n</ol>\n"
+}
+
+test "html: task lists and description lists" {
+    let tasks: str = "- [ ] todo\n- [x] done\n- [X] also done\n"
+    assert render_html(tasks) == "<ul class=\"task-list\">\n<li>\n<input disabled=\"\" type=\"checkbox\"/>\ntodo\n</li>\n<li>\n<input disabled=\"\" type=\"checkbox\" checked=\"\"/>\ndone\n</li>\n<li>\n<input disabled=\"\" type=\"checkbox\" checked=\"\"/>\nalso done\n</li>\n</ul>\n"
+
+    let desc: str = ": orange\n\n citrus fruit\n: apple\n\n malus fruit\n"
+    assert render_html(desc) == "<dl>\n<dt>orange</dt>\n<dd>\n<p>citrus fruit</p>\n</dd>\n<dt>apple</dt>\n<dd>\n<p>malus fruit</p>\n</dd>\n</dl>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pipe tables: thead/tbody, alignment, captions, verbatim pipes, escapes
+// ---------------------------------------------------------------------------
+
+test "html: pipe tables with thead/tbody, alignment and captions" {
+    let tbl: str = "| Name | Score | Align |\n|:-----|:-----:|------:|\n| Alice | 100 | right |\n| Bob | 95 | end |\n^ Final standings\n"
+    let html5: str = render_html(tbl)
+    assert html5 == "<table>\n<caption>Final standings</caption>\n<thead>\n<tr>\n<th style=\"text-align: left;\">Name</th>\n<th style=\"text-align: center;\">Score</th>\n<th style=\"text-align: right;\">Align</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align: left;\">Alice</td>\n<td style=\"text-align: center;\">100</td>\n<td style=\"text-align: right;\">right</td>\n</tr>\n<tr>\n<td style=\"text-align: left;\">Bob</td>\n<td style=\"text-align: center;\">95</td>\n<td style=\"text-align: right;\">end</td>\n</tr>\n</tbody>\n</table>\n"
+
+    // jotdown_compat omits <thead>/<tbody>.
+    let jt: str = render_html_with_options(
+        "| a | b |\n|---|--:|\n| 1 | 2 |\n",
+        ParseOptions.default(),
+        HtmlOptions.jotdown_compat(),
+    )
+    assert jt == "<table>\n<tr>\n<th>a</th>\n<th style=\"text-align: right;\">b</th>\n</tr>\n<tr>\n<td>1</td>\n<td style=\"text-align: right;\">2</td>\n</tr>\n</table>\n"
+}
+
+test "html: table edge cases from tables.test" {
+    let opts: HtmlOptions = HtmlOptions.jotdown_compat()
+    assert render_html_with_options("|a|\n\n|b|\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td>a</td>\n</tr>\n</table>\n<table>\n<tr>\n<td>b</td>\n</tr>\n</table>\n"
+
+    assert render_html_with_options("| :-: |\n|a|\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td style=\"text-align: center;\">a</td>\n</tr>\n</table>\n"
+
+    assert render_html_with_options("|:--------------.|\n|a|\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td>:–––––––.</td>\n</tr>\n<tr>\n<td>a</td>\n</tr>\n</table>\n"
+
+    assert render_html_with_options("|a|\n|b\\|\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td>a</td>\n</tr>\n</table>\n<p>|b|</p>\n"
+
+    assert render_html_with_options("| ``` `` ``` |\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td><code>``</code></td>\n</tr>\n</table>\n"
+
+    assert render_html_with_options("| `\\` |\n", ParseOptions.default(), opts)
+        == "<table>\n<tr>\n<td><code>\\</code></td>\n</tr>\n</table>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Inline formatting, verbatim, math, raw inline, escapes, smart punctuation
+// ---------------------------------------------------------------------------
+
+test "html: inline containers and braced variants" {
+    let src: str = "_emph_ {_emph_}\n*strong* {*strong*}\n{=highlight=}\n^sup^ {^super^}\n~sub~ {~sub~}\n{+insert+}\n{-delete-}\n'single' {'quotes'}\n\"double\" {\"quotes\"}\n"
+    assert render_html(src) == "<p><em>emph</em> <em>emph</em>\n<strong>strong</strong> <strong>strong</strong>\n<mark>highlight</mark>\n<sup>sup</sup> <sup>super</sup>\n<sub>sub</sub> <sub>sub</sub>\n<ins>insert</ins>\n<del>delete</del>\n‘single’ ‘quotes’\n“double” “quotes”</p>\n"
+}
+
+test "html: verbatim backtick rules, raw inline, and math" {
+    assert render_html("`verbatim\\`\n") == "<p><code>verbatim\\</code></p>\n"
+    assert render_html("``verbatim\\``\n") == "<p><code>verbatim\\</code></p>\n"
+    assert render_html("`` `verbatim\\` ``\n") == "<p><code>`verbatim\\`</code></p>\n"
+    assert render_html("`verbatim`{=}\n") == "<p><code>verbatim</code>{=}</p>\n"
+    assert render_html("`<tag>a</tag>`{=html}\n") == "<p><tag>a</tag></p>\n"
+    assert render_html_with_options("`<tag>a</tag>`{=html}\n", ParseOptions.default(), HtmlOptions.safe())
+        == "<p></p>\n"
+
+    let math_src: str = "inline $`a\\cdot{}b` or\ndisplay $$$$`\\frac{a}{b}` and $5 + $10\n"
+    assert render_html(math_src) == "<p>inline <span class=\"math inline\">\\(a\\cdot{}b\\)</span> or\ndisplay <span class=\"math display\">\\[\\frac{a}{b}\\]</span> and $5 + $10</p>\n"
+}
+
+test "html: smart punctuation quotes, dashes, ellipsis, and disable option" {
+    assert render_html("a'b'c\n") == "<p>a’b’c</p>\n"
+    assert render_html("a\"b\"c\n") == "<p>a“b”c</p>\n"
+    assert render_html("これは\"サンプル\"です\n") == "<p>これは“サンプル”です</p>\n"
+    assert render_html("'}single{'\n\"}double{\"\n") == "<p>’single‘\n”double“</p>\n"
+    assert render_html("'}Tis Socrates'\n") == "<p>’Tis Socrates’</p>\n"
+    assert render_html("yes... 57--33 oxen---and ---- ----- ------\n")
+        == "<p>yes… 57–33 oxen—and –– —– ——</p>\n"
+
+    let no_smart: ParseOptions = ParseOptions { smart_punctuation: false, ..ParseOptions.default() }
+    assert render_html_with_options("\"hi\" -- --- ...\n", no_smart, HtmlOptions.default())
+        == "<p>\"hi\" -- --- ...</p>\n"
+}
+
+test "html: escapes, hardbreaks, softbreaks, nbsp, symbols" {
+    assert render_html("<>&\n") == "<p>&lt;&gt;&amp;</p>\n"
+    assert render_html("\\*a\\*\n") == "<p>*a*</p>\n"
+    assert render_html("no\\ break\n") == "<p>no&nbsp;break</p>\n"
+    assert render_html("hard\\\nbreak\n") == "<p>hard<br>\nbreak</p>\n"
+    assert render_html("a :rocket:\n") == "<p>a :rocket:</p>\n"
+}
+
+// ---------------------------------------------------------------------------
+// 7. Links, link definitions, images, autolinks, spans, URL sanitization
+// ---------------------------------------------------------------------------
+
+test "html: links, reference definitions with attributes, images, autolinks" {
+    let ref_src: str = "[foo][bar]: click me\n\n{title=\"Example link\"}\n{rel=\"external\"}\n[bar]: https://example.com\n"
+    assert render_html(ref_src)
+        == "<p><a href=\"https://example.com\" title=\"Example link\" rel=\"external\">foo</a>: click me</p>\n"
+
+    assert render_html("[a][label]\n[b][non-existent]\n\n[label]: url\n")
+        == "<p><a href=\"url\">a</a>\n<a>b</a></p>\n"
+
+    assert render_html("[花](https://example.com)\n")
+        == "<p><a href=\"https://example.com\">花</a></p>\n"
+
+    assert render_html("<https://example.com>\n<me@example.com>\n")
+        == "<p><a href=\"https://example.com\">https://example.com</a>\n<a href=\"mailto:me@example.com\">me@example.com</a></p>\n"
+
+    assert render_html("![[`some` _alt_ {+text+}]{#x}](photo.jpg)\n")
+        == "<p><img alt=\"some alt text\" src=\"photo.jpg\"></p>\n"
+
+    assert render_html("![img2 ![img1 ![img0](0.png)](1.png)](2.png)\n")
+        == "<p><img alt=\"img2 img1 img0\" src=\"2.png\"></p>\n"
+
+    assert render_html("![some \"alt\" text](img.png)\n")
+        == "<p><img alt=\"some “alt” text\" src=\"img.png\"></p>\n"
+
+    assert render_html("![`let x = \"x\";`](img.png)\n")
+        == "<p><img alt=\"let x = &quot;x&quot;;\" src=\"img.png\"></p>\n"
+
+    // Exclamation mark before attributed span becomes literal `!` + `<span>`.
+    assert render_html("![hi]{.cls}\n") == "<p>!<span class=\"cls\">hi</span></p>\n"
+}
+
+test "html: inline multiline and consecutive invalid attributes" {
+    let src: str = "_abc def_{.a}{.b #i}{%%}{.c\ninvalid}\n"
+    assert render_html(src)
+        == "<p><em id=\"i\" class=\"a b\">abc def</em>{.c\ninvalid}</p>\n"
+
+    let ml: str = "> _abc_{a=b\n> c=d}\n"
+    assert render_html(ml)
+        == "<blockquote>\n<p><em a=\"b\" c=\"d\">abc</em></p>\n</blockquote>\n"
+}
+
+test "html: optional URL sanitization blocks javascript/vbscript/data schemes" {
+    let xss: str = "[click](javascript:alert(1)) [obf](  JaVaScRiPt:alert(2)) [vb](vbscript:msg) [data](data:text/html,<script>) [ok](https://djot.net) ![bad](javascript:x)\n"
+    let safe_html: str = render_html_with_options(xss, ParseOptions.default(), HtmlOptions.safe())
+    assert !safe_html.contains("javascript:")
+    assert !safe_html.contains("JaVaScRiPt:")
+    assert !safe_html.contains("vbscript:")
+    assert !safe_html.contains("data:text/html")
+    assert safe_html.contains("<a href=\"https://djot.net\">ok</a>")
+    assert safe_html.contains("<a>click</a>")
+    assert safe_html.contains("<img alt=\"bad\">")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Footnotes (ported from `tests/html-ut/ut/footnotes.test`)
+// ---------------------------------------------------------------------------
+
+test "html: footnotes, nested footnotes, chained refs, unreferenced, self-ref" {
+    let chained: str = "[^a]\n\n[^a]: a[^b][^c]\n[^b]: b\n"
+    assert render_html(chained) == "<p><a id=\"fnref1\" href=\"#fn1\" role=\"doc-noteref\"><sup>1</sup></a></p>\n<section role=\"doc-endnotes\">\n<hr>\n<ol>\n<li id=\"fn1\">\n<p>a<a id=\"fnref2\" href=\"#fn2\" role=\"doc-noteref\"><sup>2</sup></a><a id=\"fnref3\" href=\"#fn3\" role=\"doc-noteref\"><sup>3</sup></a><a href=\"#fnref1\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n<li id=\"fn2\">\n<p>b<a href=\"#fnref2\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n<li id=\"fn3\">\n<p><a href=\"#fnref3\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n</ol>\n</section>\n"
+
+    // Unreferenced footnotes are omitted.
+    assert render_html("para\n\n[^a]: a[^b][^c]\n[^b]: b\n") == "<p>para</p>\n"
+
+    // Nested footnote definitions.
+    let nested: str = "[^b]\n[^a]\n\n[^a]: [^b]: inner\n"
+    assert render_html(nested) == "<p><a id=\"fnref1\" href=\"#fn1\" role=\"doc-noteref\"><sup>1</sup></a>\n<a id=\"fnref2\" href=\"#fn2\" role=\"doc-noteref\"><sup>2</sup></a></p>\n<section role=\"doc-endnotes\">\n<hr>\n<ol>\n<li id=\"fn1\">\n<p>inner<a href=\"#fnref1\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n<li id=\"fn2\">\n<p><a href=\"#fnref2\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n</ol>\n</section>\n"
+
+    // Self-referential footnote terminates without infinite loop.
+    let self_ref: str = "x[^self]\n\n[^self]: loops [^self]\n"
+    let self_html: str = render_html(self_ref)
+    assert self_html.contains("id=\"fn1\"")
+    assert self_html.contains("role=\"doc-backlink\"")
+}
+
+// ---------------------------------------------------------------------------
+// 9. Minified / Indented modes, CRLF, AST queries, JSON, max_depth guard
+// ---------------------------------------------------------------------------
+
+test "html: minified and indented rendering (ported from jotdown/tests/html.rs)" {
+    let list_src: str = "- a\n\n  - b\n\n  - c\n"
+    assert render_html_with_options(list_src, ParseOptions.default(), HtmlOptions.minified())
+        == "<ul><li>a<ul><li><p>b</p></li><li><p>c</p></li></ul></li></ul>"
+
+    assert render_html_with_options("> a\n> b\n", ParseOptions.default(), HtmlOptions.indented("\t", 0u64))
+        == "<blockquote>\n\t<p>a\n\tb</p>\n</blockquote>\n"
+
+    assert render_html_with_options("> a\n", ParseOptions.default(), HtmlOptions.indented("    ", 1u64))
+        == "    <blockquote>\n        <p>a</p>\n    </blockquote>\n"
+}
+
+test "ast & json: full document parse, queries, and valid JSON export" {
+    let src: str = "{.lead}\n# Hello *Djot*\n\nVisit [Djot](https://djot.net) and [^n1].\n\n| A | B |\n|---|--:|\n| 1 | 2 |\n^ Stats\n\n[^n1]: Footnote body.\n"
+    let doc: Document = parse(src)
+
+    let hs: Vec<HeadingInfo> = doc.headings()
+    assert hs.len() == 1u64
+    assert hs[0u64].level == 1u16
+    assert hs[0u64].id == "Hello-Djot"
+    assert hs[0u64].text == "Hello Djot"
+
+    let ls: Vec<LinkInfo> = doc.links()
+    assert ls.len() == 1u64
+    assert ls[0u64].destination == "https://djot.net"
+    assert ls[0u64].text == "Djot"
+
+    assert doc.footnotes.len() == 1u64
+    assert doc.footnotes[0u64].label == "n1"
+
+    let compact: str = to_json(doc)
+    let pretty: str = to_json_pretty(doc)?
+    assert !pretty.is_empty()
+
+    let compact_bytes: Vec<u8> = std.bytes.of_str(compact)
+    let cur: std.json.Cursor = std.json.Cursor.new(compact_bytes.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+}
+
+test "crlf normalization and full all.dj integration" {
+    let crlf: str = "# Title\r\n\r\nHello *world*!\r\n"
+    assert render_html(crlf) == render_html("# Title\n\nHello *world*!\n")
+
+    let all_dj: str = "{.class}\n{#id}\n{attr=value}\n# heading\n\n## sub heading\n\npara\n\n::: div-class\n\n- list item\n\n    - indented list item\n\n```lang\ncode block\n```\n\n:::\n\n> blockquote\n> > inner\n> > inner\n> outer\n\n[tag]: url\n[^footnote]: description\n\ninline `verbatim` _emphasis_, *strong*, ^sup^, ~sub~, {-del-}, {+ins+} \\\n[link][], [text][tag], [text](url), ![alt text](src), <https://example.com>,\n<mail@example.com>, {=mark=}, 'single', \"double\", $`inline`, $$$$`display`\n{%comment%}, [span of text]{with=some .attributes}, $`<em>raw html</em>`{=html}\n\n- * - * - * -\n"
+    let doc: Document = parse(all_dj)
+    let html: str = document_to_html(doc)
+    assert html.contains("<section id=\"id\" class=\"class\" attr=\"value\">")
+    assert html.contains("<div class=\"div-class\">")
+    assert html.contains("<code class=\"language-lang\">code block\n</code>")
+    assert html.contains("<blockquote>")
+    assert html.contains("<a href=\"url\">text</a>")
+    assert html.contains("<mark>mark</mark>")
+    assert html.contains("<span class=\"math inline\">\\(inline\\)</span>")
+    assert html.contains("<span class=\"math display\">\\[display\\]</span>")
+    assert html.contains("<em>raw html</em>")
+    assert html.contains("<hr>")
+    let json_s: str = to_json(doc)
+    let json_bytes: Vec<u8> = std.bytes.of_str(json_s)
+    let _ = std.json.Cursor.new(json_bytes.view_of()).field("type")?.as_str()?
+}
+
+test "max_depth guard handles deeply nested adversarial blockquotes, divs, lists and inlines" {
+    let bq_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..150u64 {
+        bq_buf.push_str("> ")
+    }
+    bq_buf.push_str("deep\n")
+    let bq_src: str = bytes_to_str(move bq_buf)
+    let doc_bq: Document = parse(bq_src)
+    let html_bq: str = document_to_html(doc_bq)
+    assert html_bq.contains("deep")
+    let _ = to_json(doc_bq)
+
+    let div_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..120u64 {
+        div_buf.push_str("::: d\n")
+    }
+    div_buf.push_str("leaf\n")
+    for _ in 0u64..120u64 {
+        div_buf.push_str(":::\n")
+    }
+    let div_src: str = bytes_to_str(move div_buf)
+    let doc_div: Document = parse(div_src)
+    let html_div: str = document_to_html(doc_div)
+    assert html_div.contains("leaf")
+    let _ = to_json(doc_div)
+
+    let inl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..150u64 {
+        inl_buf.push_str("{*")
+    }
+    inl_buf.push_str("core")
+    for _ in 0u64..150u64 {
+        inl_buf.push_str("*}")
+    }
+    let inl_src: str = bytes_to_str(move inl_buf)
+    let doc_inl: Document = parse(inl_src)
+    let html_inl: str = document_to_html(doc_inl)
+    assert html_inl.contains("core")
+    let _ = to_json(doc_inl)
+}
+
+test "conformance: multiline link defs, class merging, dangling attrs, multiblock footnotes, desc edge cases" {
+    // Multiline link definition URL concatenation.
+    assert render_html("[text][lbl]\n\n[lbl]: u\n rl\n") == "<p><a href=\"url\">text</a></p>\n"
+    assert render_html("[text][lbl]\n\n[lbl]:\n url\n cont\n") == "<p><a href=\"urlcont\">text</a></p>\n"
+
+    // Link reference merges definition classes before inline classes.
+    assert render_html("[text][lbl]{.link}\n\n{.def}\n[lbl]: url\n")
+        == "<p><a href=\"url\" class=\"def link\">text</a></p>\n"
+
+    // Multiline inline link strips newlines.
+    assert render_html("> [txt](multi\n> line)\n")
+        == "<blockquote>\n<p><a href=\"multiline\">txt</a></p>\n</blockquote>\n"
+
+    // Dangling block and inline attributes do not render tags and stay in event stream
+    // (matches `jotdown/src/lib.rs` doc test verbatim).
+    let dang: Document = parse("{#a}\n\ninline {#b}\n\n{#c}\n")
+    assert document_to_html(dang) == "\n<p>inline </p>\n"
+    let attr_ev_count: u64 = 0u64
+    for ev in dang.events {
+        if ev is .Attributes { .. } {
+            attr_ev_count += 1u64
+        }
+    }
+    assert attr_ev_count == 3u64
+
+    // Multiblock footnote puts backlink inside the final paragraph.
+    let mb_fn: str = "[^a]\n\n[^a]: first\n\n second\n"
+    assert render_html(mb_fn)
+        == "<p><a id=\"fnref1\" href=\"#fn1\" role=\"doc-noteref\"><sup>1</sup></a></p>\n<section role=\"doc-endnotes\">\n<hr>\n<ol>\n<li id=\"fn1\">\n<p>first</p>\n<p>second<a href=\"#fnref1\" role=\"doc-backlink\">↩︎</a></p>\n</li>\n</ol>\n</section>\n"
+
+    // Description list edge cases: empty detail, empty term, empty `:`.
+    assert render_html(": term\n") == "<dl>\n<dt>term</dt>\n<dd>\n</dd>\n</dl>\n"
+    assert render_html(":\n\n  body\n") == "<dl>\n<dt></dt>\n<dd>\n<p>body</p>\n</dd>\n</dl>\n"
+    assert render_html(":\n") == "<dl>\n<dt></dt>\n<dd>\n</dd>\n</dl>\n"
+
+    // Safe mode also strips attribute-injected dangerous href/src values.
+    let attr_xss: str = "text{href=\"javascript:alert(1)\"}\n"
+    assert !render_html_with_options(attr_xss, ParseOptions.default(), HtmlOptions.safe()).contains("javascript:")
+}
+

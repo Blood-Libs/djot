@@ -1,0 +1,1614 @@
+/// Public Djot entrypoints, pre-pass reference/heading resolution, flat-arena AST builder,
+/// document queries, and RFC 8259 JSON exporter (`std.json.Writer`).
+namespace djot
+
+/// Parses Djot source text into a full [[Document]] (flat-arena AST + streaming event log)
+/// using default [[ParseOptions]].
+pub fn parse(src: str) -> Document {
+    parse_with_options(src, ParseOptions.default())
+}
+
+/// Parses Djot source text into a [[Document]] using custom [[ParseOptions]].
+pub fn parse_with_options(src: str, opts: ParseOptions) -> Document {
+    let norm: str = normalize_line_endings(src)
+    let events: Vec<Event> = parse_events_normalized(norm, opts)
+    build_document(move events)
+}
+
+/// Parses Djot source text into a streaming [[Event]] vector using default [[ParseOptions]].
+pub fn parse_events(src: str) -> Vec<Event> {
+    parse_events_with_options(src, ParseOptions.default())
+}
+
+/// Parses Djot source text into a streaming [[Event]] vector using custom [[ParseOptions]].
+pub fn parse_events_with_options(src: str, opts: ParseOptions) -> Vec<Event> {
+    let norm: str = normalize_line_endings(src)
+    parse_events_normalized(norm, opts)
+}
+
+/// Normalizes `\r\n` and lone `\r` to `\n` (fast zero-work path when `\r` is absent).
+priv fn normalize_line_endings(src: str) -> str {
+    let len: u64 = src.len()
+    let has_cr: bool = for i in 0u64..len {
+        if src.byte(i) == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cr {
+        return src.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = src.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < len && src.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    bytes_to_str(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-pass: link reference definitions and deduplicated heading auto-IDs
+// ---------------------------------------------------------------------------
+
+priv struct HeadingRecord {
+    priv location: u64,
+    priv id_auto: str,
+    priv text: str,
+    priv id_override: Option<str>,
+}
+
+priv struct LinkDefRecord {
+    priv url: str,
+    priv attrs: Attributes,
+}
+
+priv struct PrePass {
+    priv link_defs: std.SecureMap<str, LinkDefRecord>,
+    priv headings_by_loc: std.SecureMap<str, u64>,
+    priv headings_by_text: std.SecureMap<str, u64>,
+    priv headings: Vec<HeadingRecord>,
+}
+
+priv fn PrePass.heading_id(pp: PrePass, idx: u64) -> str {
+    match pp.headings[idx].id_override {
+        .Some(ov) => ov.clone(),
+        .None => pp.headings[idx].id_auto.clone(),
+    }
+}
+
+priv fn PrePass.heading_id_by_location(pp: PrePass, loc: u64) -> Option<str> {
+    let key: str = u64_to_str(loc)
+    match pp.headings_by_loc.get_cloned_str(key) {
+        .Some(idx) => .Some(pp.heading_id(idx)),
+        .None => .None,
+    }
+}
+
+priv fn PrePass.heading_id_by_label(pp: PrePass, label: str) -> Option<str> {
+    match pp.headings_by_text.get_cloned_str(label) {
+        .Some(idx) => .Some(pp.heading_id(idx)),
+        .None => .None,
+    }
+}
+
+priv fn u64_to_str(n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64(n)
+    bytes_to_str(move b)
+}
+
+priv fn run_pre_pass(src: str, blocks: Vec<BlockEvent>, opts: ParseOptions) -> PrePass {
+    let link_defs: std.SecureMap<str, LinkDefRecord> = new_secure_map()
+    let headings: Vec<HeadingRecord> = []
+    let headings_by_loc: std.SecureMap<str, u64> = new_secure_map()
+    let headings_by_text: std.SecureMap<str, u64> = new_secure_map()
+    let used_ids: std.SecureMap<str, bool> = new_secure_map()
+
+    let attr_prev: Vec<Span> = []
+    let i: u64 = 0u64
+    let n: u64 = blocks.len()
+    while i < n {
+        let ev_kind: BlockEventKind = blocks[i].kind
+        let ev_span: Span = blocks[i].span
+        match ev_kind {
+            .Enter { node: .Leaf { leaf: .LinkDefinition { label_start, label_end } } } => {
+                let attrs: Attributes = parse_attr_spans(src, attr_prev)
+                attr_prev.clear()
+                let url_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                i += 1u64
+                while i < n && blocks[i].kind is .Inline {
+                    let sp: Span = blocks[i].span
+                    let ts: u64 = trim_start_ws_index(src, sp.start, sp.end)
+                    let te: u64 = trim_end_ws_index(src, ts, sp.end)
+                    if ts < te {
+                        url_buf.push_str(src[ts..te])
+                    }
+                    i += 1u64
+                }
+                let label: str = src[label_start..label_end].clone()
+                let url: str = bytes_to_str(move url_buf)
+                link_defs.insert(move label, LinkDefRecord { url, attrs })
+                continue
+            },
+            .Enter { node: .Leaf { leaf: .Heading { pos, .. } } } => {
+                let attrs: Attributes = parse_attr_spans(src, attr_prev)
+                attr_prev.clear()
+                let id_override: Option<str> = attrs.get_value("id")
+
+                let line_spans: Vec<Span> = []
+                i += 1u64
+                while i < n && blocks[i].kind is .Inline {
+                    line_spans.push(blocks[i].span)
+                    i += 1u64
+                }
+
+                let inl_out: InlineParseOutput = parse_inline_lines(
+                    src,
+                    move line_spans,
+                    opts.smart_punctuation,
+                    opts.max_depth,
+                )
+                let id_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let text_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let last_ws: bool = true
+
+                for iev in inl_out.events {
+                    match iev.kind {
+                        .Str => {
+                            let seg: str = src[iev.span.start..iev.span.end].clone()
+                            text_buf.push_str(seg)
+                            last_ws = append_heading_id_chars(mut id_buf, seg, last_ws)
+                        },
+                        .Atom { atom: .Softbreak } => {
+                            text_buf.push_byte(32u8)
+                            id_buf.push_byte(45u8)
+                        },
+                        _ => {},
+                    }
+                }
+
+                let raw_id: str = bytes_to_str(move id_buf)
+                let trim_id_end: u64 = raw_id.len()
+                while trim_id_end > 0u64 && raw_id.byte(trim_id_end - 1u64) == 45u8 {
+                    trim_id_end -= 1u64
+                }
+                let id_auto: str = raw_id[0u64..trim_id_end].clone()
+
+                // Deduplicate heading ID (`s-1`, `heading-1`, `heading-2`, ...).
+                if id_auto.is_empty() || used_ids.contains_str(id_auto) {
+                    let base: str = if id_auto.is_empty() { "s" } else { id_auto }
+                    let num: u64 = 1u64
+                    while true {
+                        let cand_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 8u64)
+                        cand_buf.push_str(base)
+                        cand_buf.push_byte(45u8)
+                        cand_buf.push_u64(num)
+                        let cand: str = bytes_to_str(move cand_buf)
+                        if !used_ids.contains_str(cand) {
+                            id_auto = cand
+                            break
+                        }
+                        num += 1u64
+                    }
+                }
+
+                used_ids.insert(id_auto.clone(), true)
+                let text: str = bytes_to_str(move text_buf)
+                let h_idx: u64 = headings.len()
+                headings_by_loc.insert(u64_to_str(pos), h_idx)
+                if !headings_by_text.contains_str(text) {
+                    headings_by_text.insert(text.clone(), h_idx)
+                }
+                headings.push(HeadingRecord {
+                    location: pos,
+                    id_auto,
+                    text,
+                    id_override,
+                })
+                continue
+            },
+            .Atom { atom: .Attributes } => {
+                attr_prev.push(ev_span)
+            },
+            .Enter { .. } | .Exit { node: .Container { cont: .Section { .. } } } => {},
+            _ => {
+                attr_prev.clear()
+            },
+        }
+        i += 1u64
+    }
+
+    PrePass { link_defs, headings_by_loc, headings_by_text, headings }
+}
+
+priv fn parse_attr_spans(src: str, spans: Vec<Span>) -> Attributes {
+    let attrs: Attributes = Attributes.new()
+    for sp in spans {
+        let _ = try {
+            append_parsed_attributes(mut attrs, src, sp.start, sp.end)?
+            0u64
+        } catch {
+            AttrError { .. } => 0u64,
+        }
+    }
+    attrs
+}
+
+priv fn append_heading_id_chars(mut id_buf: std.bytes.Bytes, seg: str, last_ws_in: bool) -> bool {
+    let last_ws: bool = last_ws_in
+    let len: u64 = seg.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let b: u8 = seg.byte(pos)
+        if b < 128u8 {
+            if is_ascii_ws(b) {
+                while pos < len && is_ascii_ws(seg.byte(pos)) {
+                    pos += 1u64
+                }
+                if !last_ws {
+                    last_ws = true
+                    id_buf.push_byte(45u8)
+                }
+            } else if !is_ascii_punct(b) || b == 45u8 || b == 95u8 {
+                id_buf.push_byte(b)
+                last_ws = false
+                pos += 1u64
+            } else {
+                pos += 1u64
+            }
+        } else {
+            // Preserve multi-byte UTF-8 character intact.
+            let decoded: std.text.Decoded = std.text.decode_char(seg, pos)
+            let step: u64 = if decoded.len > 0u64 { decoded.len } else { 1u64 }
+            let end_c: u64 = if pos + step <= len { pos + step } else { len }
+            let k: u64 = pos
+            while k < end_c {
+                id_buf.push_byte(seg.byte(k))
+                k += 1u64
+            }
+            last_ws = false
+            pos = end_c
+        }
+    }
+    last_ws
+}
+
+// ---------------------------------------------------------------------------
+// Combined block + inline event stream generator (faithful to `jotdown::Parser`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
+    let blocks: Vec<BlockEvent> = parse_blocks(src, opts)
+    let pp: PrePass = run_pre_pass(src, blocks, opts)
+    let out: Vec<Event> = Vec.with_capacity(blocks.len() * 2u64)
+
+    let has_block_attrs: bool = false
+    let block_attrs: Attributes = Attributes.new()
+    let block_attrs_span: Span = Span.new(0u64, 0u64)
+    let table_head_row: bool = false
+    let verbatim: bool = false
+
+    let i: u64 = 0u64
+    let n: u64 = blocks.len()
+    while i < n {
+        let ev_kind: BlockEventKind = blocks[i].kind
+        let ev_span: Span = blocks[i].span
+        match ev_kind {
+            .Stale => {
+                i += 1u64
+            },
+            .Atom { atom } => {
+                match atom {
+                    .Blankline => {
+                        out.push(.Blankline { span: ev_span })
+                    },
+                    .ThematicBreak => {
+                        let attrs: Attributes = if has_block_attrs {
+                            ev_span.start = block_attrs_span.start
+                            has_block_attrs = false
+                            std.mem.take(mut block_attrs)
+                        } else {
+                            Attributes.new()
+                        }
+                        out.push(.ThematicBreak { attrs, span: ev_span })
+                    },
+                    .Attributes => {
+                        if !has_block_attrs {
+                            block_attrs = Attributes.new()
+                            block_attrs_span = ev_span
+                            has_block_attrs = true
+                        }
+                        let _ = try {
+                            append_parsed_attributes(mut block_attrs, src, ev_span.start, ev_span.end)?
+                            0u64
+                        } catch {
+                            AttrError { .. } => 0u64,
+                        }
+                        block_attrs_span.end = ev_span.end
+                        let next_is_blank: bool = i + 1u64 < n
+                            && blocks[i + 1u64].kind is .Atom { atom: .Blankline }
+                        if next_is_blank {
+                            let flushed: Attributes = std.mem.take(mut block_attrs)
+                            has_block_attrs = false
+                            out.push(.Attributes { attrs: flushed, span: block_attrs_span })
+                        }
+                    },
+                }
+                i += 1u64
+            },
+            .Enter { node } => {
+                let cont: Container = block_node_to_container(
+                    src,
+                    node,
+                    pp,
+                    true,
+                    mut table_head_row,
+                    mut verbatim,
+                )
+                let attrs: Attributes = if has_block_attrs {
+                    ev_span.start = block_attrs_span.start
+                    has_block_attrs = false
+                    std.mem.take(mut block_attrs)
+                } else {
+                    Attributes.new()
+                }
+                out.push(.Start { container: cont, attrs, span: ev_span })
+                i += 1u64
+            },
+            .Exit { node } => {
+                if has_block_attrs {
+                    let flushed: Attributes = std.mem.take(mut block_attrs)
+                    has_block_attrs = false
+                    out.push(.Attributes { attrs: flushed, span: block_attrs_span })
+                    // Do not advance `i`: re-process this Exit event on next iteration.
+                    continue
+                }
+                let cont: Container = block_node_to_container(
+                    src,
+                    node,
+                    pp,
+                    false,
+                    mut table_head_row,
+                    mut verbatim,
+                )
+                out.push(.End { container: cont, span: ev_span })
+                i += 1u64
+            },
+            .Inline => {
+                if verbatim {
+                    if !ev_span.is_empty() {
+                        out.push(.Str { text: src[ev_span.start..ev_span.end].clone(), span: ev_span })
+                    }
+                    i += 1u64
+                } else {
+                    let line_spans: Vec<Span> = []
+                    while i < n && blocks[i].kind is .Inline {
+                        line_spans.push(blocks[i].span)
+                        i += 1u64
+                    }
+                    let inl_out: InlineParseOutput = parse_inline_lines(
+                        src,
+                        move line_spans,
+                        opts.smart_punctuation,
+                        opts.max_depth,
+                    )
+                    emit_inline_events(src, inl_out, pp, mut out)
+                }
+            },
+        }
+    }
+
+    if has_block_attrs {
+        let flushed: Attributes = std.mem.take(mut block_attrs)
+        out.push(.Attributes { attrs: flushed, span: block_attrs_span })
+    }
+
+    out
+}
+
+priv fn block_node_to_container(
+    src: str,
+    node: BlockNodeKind,
+    pp: PrePass,
+    enter: bool,
+    mut table_head_row: bool,
+    mut verbatim: bool,
+) -> Container {
+    match node {
+        .Leaf { leaf } => match leaf {
+            .Paragraph => .Paragraph,
+            .Heading { level, has_section, pos } => {
+                let id: str = pp.heading_id_by_location(pos) ?? ""
+                .Heading { level, has_section, id }
+            },
+            .DescriptionTerm => .DescriptionTerm,
+            .CodeBlock { lang_start, lang_end } => {
+                verbatim = enter
+                if lang_start < lang_end && src.byte(lang_start) == 61u8 {
+                    .RawBlock { format: src[(lang_start + 1u64)..lang_end].clone() }
+                } else {
+                    .CodeBlock { language: src[lang_start..lang_end].clone() }
+                }
+            },
+            .TableCell { alignment } => .TableCell { alignment, head: table_head_row },
+            .Caption => .Caption,
+            .LinkDefinition { label_start, label_end } => {
+                verbatim = enter
+                .LinkDefinition { label: src[label_start..label_end].clone() }
+            },
+        },
+        .Container { cont } => match cont {
+            .Document => .Document,
+            .Blockquote => .Blockquote,
+            .Div { class_start, class_end } => .Div { class: src[class_start..class_end].clone() },
+            .Footnote { label_start, label_end } => .Footnote { label: src[label_start..label_end].clone() },
+            .List { ty, tight } => match ty {
+                .Description => .DescriptionList,
+                .Unordered { bullet_byte } => .List {
+                    kind: .Unordered { bullet: bullet_from_byte(bullet_byte) },
+                    tight,
+                },
+                .Task { bullet_byte } => .List {
+                    kind: .Task { bullet: bullet_from_byte(bullet_byte) },
+                    tight,
+                },
+                .Ordered { num, style } => .List {
+                    kind: .Ordered { numbering: num.numbering, style, start: num.value },
+                    tight,
+                },
+            },
+            .ListItem { kind } => match kind {
+                .Task { checked } => .TaskListItem { checked },
+                .Description => .DescriptionDetails,
+                .List => .ListItem,
+            },
+            .Table => .Table,
+            .TableRow { head } => {
+                if enter {
+                    table_head_row = head
+                }
+                .TableRow { head }
+            },
+            .Section { pos } => {
+                let id: str = pp.heading_id_by_location(pos) ?? ""
+                .Section { id }
+            },
+        },
+    }
+}
+
+priv fn emit_inline_events(src: str, inl: InlineParseOutput, pp: PrePass, mut out: Vec<Event>) {
+    let i: u64 = 0u64
+    let n: u64 = inl.events.len()
+    while i < n {
+        let pending_attrs: Attributes = Attributes.new()
+        let cur: InlineEvent = inl.events[i]
+        if cur.kind is .Attributes { attrs_idx, .. } {
+            pending_attrs = inl.store_attrs[attrs_idx].clone()
+            i += 1u64
+            if i >= n {
+                out.push(.Attributes { attrs: pending_attrs, span: cur.span })
+                break
+            }
+            cur = inl.events[i]
+        }
+
+        match cur.kind {
+            .Enter { cont } => {
+                let resolved: (Container, Attributes) = resolve_inline_container(
+                    src,
+                    cont,
+                    inl.store_strs,
+                    pp,
+                    true,
+                    pending_attrs,
+                )
+                out.push(.Start { container: resolved.0, attrs: resolved.1, span: cur.span })
+            },
+            .Exit { cont } => {
+                let resolved: (Container, Attributes) = resolve_inline_container(
+                    src,
+                    cont,
+                    inl.store_strs,
+                    pp,
+                    false,
+                    Attributes.new(),
+                )
+                out.push(.End { container: resolved.0, span: cur.span })
+            },
+            .Atom { atom } => {
+                match atom {
+                    .FootnoteReference { label_start, label_end } => {
+                        out.push(.FootnoteReference {
+                            label: src[label_start..label_end].clone(),
+                            span: cur.span,
+                        })
+                    },
+                    .Symbol { name_start, name_end } => {
+                        out.push(.Symbol {
+                            name: src[name_start..name_end].clone(),
+                            span: cur.span,
+                        })
+                    },
+                    .Quote { ty: .Single, left: true } => out.push(.LeftSingleQuote { span: cur.span }),
+                    .Quote { ty: .Single, left: false } => out.push(.RightSingleQuote { span: cur.span }),
+                    .Quote { ty: .Double, left: true } => out.push(.LeftDoubleQuote { span: cur.span }),
+                    .Quote { ty: .Double, left: false } => out.push(.RightDoubleQuote { span: cur.span }),
+                    .Ellipsis => out.push(.Ellipsis { span: cur.span }),
+                    .EnDash => out.push(.EnDash { span: cur.span }),
+                    .EmDash => out.push(.EmDash { span: cur.span }),
+                    .Nbsp => out.push(.NonBreakingSpace { span: cur.span }),
+                    .Softbreak => out.push(.Softbreak { span: cur.span }),
+                    .Hardbreak => out.push(.Hardbreak { span: cur.span }),
+                    .Escape => out.push(.Escape { span: cur.span }),
+                }
+            },
+            .Empty => {
+                if !pending_attrs.is_empty() {
+                    out.push(.Attributes { attrs: pending_attrs, span: cur.span })
+                }
+            },
+            .Str => {
+                out.push(.Str { text: src[cur.span.start..cur.span.end].clone(), span: cur.span })
+            },
+            .Attributes { .. } | .Placeholder => {},
+        }
+        i += 1u64
+    }
+}
+
+priv fn resolve_inline_container(
+    src: str,
+    cont: InlineContainer,
+    store_strs: Vec<str>,
+    pp: PrePass,
+    enter: bool,
+    attrs_in: Attributes,
+) -> (Container, Attributes) {
+    let attrs: Attributes = attrs_in.clone()
+    match cont {
+        .Span => (.Span, attrs),
+        .Verbatim => (.Verbatim, attrs),
+        .InlineMath => (.Math { display: false }, attrs),
+        .DisplayMath => (.Math { display: true }, attrs),
+        .RawFormat { fmt_start, fmt_end } => {
+            (.RawInline { format: src[fmt_start..fmt_end].clone() }, attrs)
+        },
+        .Subscript => (.Subscript, attrs),
+        .Superscript => (.Superscript, attrs),
+        .Insert => (.Insert, attrs),
+        .Delete => (.Delete, attrs),
+        .Emphasis => (.Emphasis, attrs),
+        .Strong => (.Strong, attrs),
+        .Mark => (.Mark, attrs),
+        .InlineLink { str_idx } => {
+            (.Link { destination: store_strs[str_idx].clone(), kind: .Span { kind: .Inline } }, attrs)
+        },
+        .InlineImage { str_idx } => {
+            (.Image { source: store_strs[str_idx].clone(), kind: .Inline }, attrs)
+        },
+        .ReferenceLink { str_idx } | .ReferenceImage { str_idx } => {
+            let label: str = store_strs[str_idx].clone()
+            let dst: str = label.clone()
+            let link_kind: SpanLinkType = .Unresolved
+
+            if pp.link_defs.get_view_str(label) is .Some(def_rec) {
+                dst = def_rec.url.clone()
+                link_kind = .Reference
+                if enter && !def_rec.attrs.is_empty() {
+                    let merged: Attributes = def_rec.attrs.clone()
+                    merged.extend_from(attrs)
+                    attrs = merged
+                }
+            } else if pp.heading_id_by_label(label) is .Some(hid) {
+                let h_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hid.len() + 1u64)
+                h_buf.push_byte(35u8) // '#'
+                h_buf.push_str(hid)
+                dst = bytes_to_str(move h_buf)
+                link_kind = .Reference
+            }
+
+            if cont is .ReferenceLink { .. } {
+                (.Link { destination: dst, kind: .Span { kind: link_kind } }, attrs)
+            } else {
+                (.Image { source: dst, kind: link_kind }, attrs)
+            }
+        },
+        .Autolink { url_start, url_end } => {
+            let url: str = src[url_start..url_end].clone()
+            let is_email: bool = url.contains("@")
+            let lt: LinkType = if is_email { .Email } else { .AutoLink }
+            (.Link { destination: url, kind: lt }, attrs)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flat-Arena AST Builder (from canonical Event stream -> Document)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum AstFrame {
+    Document,
+    Block { block_idx: u64 },
+    TableCaption { table_idx: u64 },
+    Inline { inline_idx: u64 },
+}
+
+priv fn build_document(move events: Vec<Event>) -> Document {
+    let root_blocks: Vec<u64> = []
+    let blocks: Vec<BlockNode> = []
+    let inlines: Vec<InlineNode> = []
+    let link_defs: Vec<LinkDef> = []
+    let footnotes: Vec<FootnoteDef> = []
+
+    let stack: Vec<AstFrame> = [.Document]
+
+    for ev in events {
+        let top: AstFrame = if stack.is_empty() { .Document } else { stack[stack.len() - 1u64] }
+        match ev {
+            .Start { container, attrs, span } => {
+                match container {
+                    .Document => {},
+                    .Caption => {
+                        if top is .Block { block_idx } {
+                            if blocks[block_idx].kind is .Table { caption_attrs, .. } {
+                                let _ = caption_attrs
+                                match blocks[block_idx].kind {
+                                    .Table { rows, .. } => {
+                                        blocks[block_idx].kind = .Table {
+                                            caption: .Some([]),
+                                            caption_attrs: attrs.clone(),
+                                            rows: rows.clone(),
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                stack.push(.TableCaption { table_idx: block_idx })
+                            }
+                        }
+                    },
+                    _ => {
+                        if container.is_block() {
+                            let bk: BlockKind = container_to_block_kind(container)
+                            let b_idx: u64 = blocks.len()
+                            blocks.push(BlockNode { kind: bk, attrs: attrs.clone(), span })
+                            attach_block_child(mut root_blocks, mut blocks, top, b_idx)
+                            stack.push(.Block { block_idx: b_idx })
+                        } else {
+                            let ik: InlineKind = container_to_inline_kind(container)
+                            let i_idx: u64 = inlines.len()
+                            inlines.push(InlineNode { kind: ik, attrs: attrs.clone(), span })
+                            attach_inline_child(mut blocks, mut inlines, top, i_idx)
+                            stack.push(.Inline { inline_idx: i_idx })
+                        }
+                    },
+                }
+            },
+            .End { container, span } => {
+                if container is .Document {
+                    continue
+                }
+                if stack.len() > 1u64 {
+                    if pop_opt(mut stack) is .Some(frame) {
+                        match frame {
+                            .Block { block_idx } => {
+                                blocks[block_idx].span.end = span.end
+                                match blocks[block_idx].kind {
+                                    .LinkDefinition { label, url } => {
+                                        link_defs.push(LinkDef {
+                                            label: label.clone(),
+                                            url: url.clone(),
+                                            attrs: blocks[block_idx].attrs.clone(),
+                                        })
+                                    },
+                                    .Footnote { label, children } => {
+                                        footnotes.push(FootnoteDef {
+                                            label: label.clone(),
+                                            children: children.clone(),
+                                            attrs: blocks[block_idx].attrs.clone(),
+                                        })
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            .Inline { inline_idx } => {
+                                inlines[inline_idx].span.end = span.end
+                            },
+                            .TableCaption { .. } | .Document => {},
+                        }
+                    }
+                }
+            },
+            .ThematicBreak { attrs, span } => {
+                let b_idx: u64 = blocks.len()
+                blocks.push(BlockNode { kind: .ThematicBreak, attrs: attrs.clone(), span })
+                attach_block_child(mut root_blocks, mut blocks, top, b_idx)
+            },
+            .Attributes { attrs, span } => {
+                match top {
+                    .Document => {
+                        let b_idx: u64 = blocks.len()
+                        blocks.push(BlockNode { kind: .DanglingAttributes, attrs: attrs.clone(), span })
+                        root_blocks.push(b_idx)
+                    },
+                    .Block { block_idx } => {
+                        if block_accepts_inlines(blocks[block_idx].kind) {
+                            let i_idx: u64 = inlines.len()
+                            inlines.push(InlineNode { kind: .DanglingAttributes, attrs: attrs.clone(), span })
+                            attach_inline_child(mut blocks, mut inlines, top, i_idx)
+                        } else {
+                            let b_idx: u64 = blocks.len()
+                            blocks.push(BlockNode { kind: .DanglingAttributes, attrs: attrs.clone(), span })
+                            attach_block_child(mut root_blocks, mut blocks, top, b_idx)
+                        }
+                    },
+                    .TableCaption { .. } | .Inline { .. } => {
+                        let i_idx: u64 = inlines.len()
+                        inlines.push(InlineNode { kind: .DanglingAttributes, attrs: attrs.clone(), span })
+                        attach_inline_child(mut blocks, mut inlines, top, i_idx)
+                    },
+                }
+            },
+            .Str { text, span } => {
+                // Direct text inside CodeBlock, RawBlock, LinkDefinition, Verbatim, Math, RawInline.
+                let appended_direct: bool = match top {
+                    .Block { block_idx } => append_block_text(mut blocks, block_idx, text),
+                    .Inline { inline_idx } => append_inline_text(mut inlines, inline_idx, text),
+                    _ => false,
+                }
+                if !appended_direct {
+                    let i_idx: u64 = inlines.len()
+                    inlines.push(InlineNode {
+                        kind: .Str { text: text.clone() },
+                        attrs: Attributes.new(),
+                        span,
+                    })
+                    attach_inline_child(mut blocks, mut inlines, top, i_idx)
+                }
+            },
+            .FootnoteReference { label, span } => {
+                let i_idx: u64 = inlines.len()
+                inlines.push(InlineNode {
+                    kind: .FootnoteReference { label: label.clone() },
+                    attrs: Attributes.new(),
+                    span,
+                })
+                attach_inline_child(mut blocks, mut inlines, top, i_idx)
+            },
+            .Symbol { name, span } => {
+                let i_idx: u64 = inlines.len()
+                inlines.push(InlineNode {
+                    kind: .Symbol { name: name.clone() },
+                    attrs: Attributes.new(),
+                    span,
+                })
+                attach_inline_child(mut blocks, mut inlines, top, i_idx)
+            },
+            .LeftSingleQuote { span } => push_inline_leaf(mut blocks, mut inlines, top, .LeftSingleQuote, span),
+            .RightSingleQuote { span } => push_inline_leaf(mut blocks, mut inlines, top, .RightSingleQuote, span),
+            .LeftDoubleQuote { span } => push_inline_leaf(mut blocks, mut inlines, top, .LeftDoubleQuote, span),
+            .RightDoubleQuote { span } => push_inline_leaf(mut blocks, mut inlines, top, .RightDoubleQuote, span),
+            .Ellipsis { span } => push_inline_leaf(mut blocks, mut inlines, top, .Ellipsis, span),
+            .EnDash { span } => push_inline_leaf(mut blocks, mut inlines, top, .EnDash, span),
+            .EmDash { span } => push_inline_leaf(mut blocks, mut inlines, top, .EmDash, span),
+            .NonBreakingSpace { span } => push_inline_leaf(mut blocks, mut inlines, top, .NonBreakingSpace, span),
+            .Softbreak { span } => push_inline_leaf(mut blocks, mut inlines, top, .Softbreak, span),
+            .Hardbreak { span } => push_inline_leaf(mut blocks, mut inlines, top, .Hardbreak, span),
+            .Escape { .. } | .Blankline { .. } => {},
+        }
+    }
+
+    Document { root_blocks, blocks, inlines, link_defs, footnotes, events }
+}
+
+priv fn push_inline_leaf(
+    mut blocks: Vec<BlockNode>,
+    mut inlines: Vec<InlineNode>,
+    top: AstFrame,
+    move kind: InlineKind,
+    span: Span,
+) {
+    let i_idx: u64 = inlines.len()
+    inlines.push(InlineNode { kind, attrs: Attributes.new(), span })
+    attach_inline_child(mut blocks, mut inlines, top, i_idx)
+}
+
+priv fn container_to_block_kind(c: Container) -> BlockKind {
+    match c {
+        .Section { id } => .Section { id: id.clone(), children: [] },
+        .Heading { level, has_section, id } => .Heading { level, id: id.clone(), has_section, inlines: [] },
+        .Paragraph => .Paragraph { inlines: [] },
+        .Blockquote => .Blockquote { children: [] },
+        .Div { class } => .Div { class: class.clone(), children: [] },
+        .CodeBlock { language } => .CodeBlock { language: language.clone(), code: "" },
+        .RawBlock { format } => .RawBlock { format: format.clone(), content: "" },
+        .List { kind, tight } => .List { kind, tight, items: [] },
+        .ListItem => .ListItem { children: [] },
+        .TaskListItem { checked } => .TaskListItem { checked, children: [] },
+        .DescriptionList => .DescriptionList { items: [] },
+        .DescriptionTerm => .DescriptionTerm { inlines: [] },
+        .DescriptionDetails => .DescriptionDetails { children: [] },
+        .Table => .Table { caption: .None, caption_attrs: Attributes.new(), rows: [] },
+        .TableRow { head } => .TableRow { head, cells: [] },
+        .TableCell { alignment, head } => .TableCell { alignment, head, inlines: [] },
+        .LinkDefinition { label } => .LinkDefinition { label: label.clone(), url: "" },
+        .Footnote { label } => .Footnote { label: label.clone(), children: [] },
+        _ => .Paragraph { inlines: [] },
+    }
+}
+
+priv fn container_to_inline_kind(c: Container) -> InlineKind {
+    match c {
+        .Span => .Span { children: [] },
+        .Emphasis => .Emphasis { children: [] },
+        .Strong => .Strong { children: [] },
+        .Mark => .Mark { children: [] },
+        .Insert => .Insert { children: [] },
+        .Delete => .Delete { children: [] },
+        .Superscript => .Superscript { children: [] },
+        .Subscript => .Subscript { children: [] },
+        .Verbatim => .Verbatim { text: "" },
+        .Math { display } => .Math { display, text: "" },
+        .RawInline { format } => .RawInline { format: format.clone(), content: "" },
+        .Link { destination, kind } => .Link { destination: destination.clone(), kind, children: [] },
+        .Image { source, kind } => .Image { source: source.clone(), kind, children: [] },
+        _ => .Span { children: [] },
+    }
+}
+
+priv fn block_accepts_inlines(k: BlockKind) -> bool {
+    match k {
+        .Heading { .. } | .Paragraph { .. } | .DescriptionTerm { .. } | .TableCell { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn append_block_text(mut blocks: Vec<BlockNode>, block_idx: u64, text: str) -> bool {
+    match blocks[block_idx].kind {
+        .CodeBlock { language, code } => {
+            let next_code: str = code.clone()
+            next_code.push(text)
+            blocks[block_idx].kind = .CodeBlock { language: language.clone(), code: next_code }
+            true
+        },
+        .RawBlock { format, content } => {
+            let next_content: str = content.clone()
+            next_content.push(text)
+            blocks[block_idx].kind = .RawBlock { format: format.clone(), content: next_content }
+            true
+        },
+        .LinkDefinition { label, url } => {
+            let next_url: str = url.clone()
+            next_url.push(text)
+            blocks[block_idx].kind = .LinkDefinition { label: label.clone(), url: next_url }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn append_inline_text(mut inlines: Vec<InlineNode>, inline_idx: u64, text: str) -> bool {
+    match inlines[inline_idx].kind {
+        .Verbatim { text: cur } => {
+            let next_t: str = cur.clone()
+            next_t.push(text)
+            inlines[inline_idx].kind = .Verbatim { text: next_t }
+            true
+        },
+        .Math { display, text: cur } => {
+            let next_t: str = cur.clone()
+            next_t.push(text)
+            inlines[inline_idx].kind = .Math { display, text: next_t }
+            true
+        },
+        .RawInline { format, content } => {
+            let next_c: str = content.clone()
+            next_c.push(text)
+            inlines[inline_idx].kind = .RawInline { format: format.clone(), content: next_c }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn attach_block_child(
+    mut root_blocks: Vec<u64>,
+    mut blocks: Vec<BlockNode>,
+    parent: AstFrame,
+    child_idx: u64,
+) {
+    match parent {
+        .Document => root_blocks.push(child_idx),
+        .Block { block_idx } => {
+            match blocks[block_idx].kind {
+                .Section { id, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Section { id: id.clone(), children: next }
+                },
+                .Blockquote { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Blockquote { children: next }
+                },
+                .Div { class, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Div { class: class.clone(), children: next }
+                },
+                .List { kind, tight, items } => {
+                    let next: Vec<u64> = items.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .List { kind, tight, items: next }
+                },
+                .ListItem { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .ListItem { children: next }
+                },
+                .TaskListItem { checked, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .TaskListItem { checked, children: next }
+                },
+                .DescriptionList { items } => {
+                    let next: Vec<u64> = items.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .DescriptionList { items: next }
+                },
+                .DescriptionDetails { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .DescriptionDetails { children: next }
+                },
+                .Table { caption, caption_attrs, rows } => {
+                    let next: Vec<u64> = rows.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Table {
+                        caption: caption.clone(),
+                        caption_attrs: caption_attrs.clone(),
+                        rows: next,
+                    }
+                },
+                .TableRow { head, cells } => {
+                    let next: Vec<u64> = cells.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .TableRow { head, cells: next }
+                },
+                .Footnote { label, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Footnote { label: label.clone(), children: next }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn attach_inline_child(
+    mut blocks: Vec<BlockNode>,
+    mut inlines: Vec<InlineNode>,
+    parent: AstFrame,
+    child_idx: u64,
+) {
+    match parent {
+        .Block { block_idx } => {
+            match blocks[block_idx].kind {
+                .Heading { level, id, has_section, inlines: xs } => {
+                    let next: Vec<u64> = xs.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Heading { level, id: id.clone(), has_section, inlines: next }
+                },
+                .Paragraph { inlines: xs } => {
+                    let next: Vec<u64> = xs.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .Paragraph { inlines: next }
+                },
+                .DescriptionTerm { inlines: xs } => {
+                    let next: Vec<u64> = xs.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .DescriptionTerm { inlines: next }
+                },
+                .TableCell { alignment, head, inlines: xs } => {
+                    let next: Vec<u64> = xs.clone()
+                    next.push(child_idx)
+                    blocks[block_idx].kind = .TableCell { alignment, head, inlines: next }
+                },
+                _ => {},
+            }
+        },
+        .TableCaption { table_idx } => {
+            match blocks[table_idx].kind {
+                .Table { caption, caption_attrs, rows } => {
+                    let next: Vec<u64> = match caption {
+                        .Some(xs) => xs.clone(),
+                        .None => [],
+                    }
+                    next.push(child_idx)
+                    blocks[table_idx].kind = .Table {
+                        caption: .Some(next),
+                        caption_attrs: caption_attrs.clone(),
+                        rows: rows.clone(),
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Inline { inline_idx } => {
+            match inlines[inline_idx].kind {
+                .Emphasis { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Emphasis { children: next }
+                },
+                .Strong { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Strong { children: next }
+                },
+                .Mark { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Mark { children: next }
+                },
+                .Insert { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Insert { children: next }
+                },
+                .Delete { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Delete { children: next }
+                },
+                .Superscript { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Superscript { children: next }
+                },
+                .Subscript { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Subscript { children: next }
+                },
+                .Span { children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Span { children: next }
+                },
+                .Link { destination, kind, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Link {
+                        destination: destination.clone(),
+                        kind,
+                        children: next,
+                    }
+                },
+                .Image { source, kind, children } => {
+                    let next: Vec<u64> = children.clone()
+                    next.push(child_idx)
+                    inlines[inline_idx].kind = .Image {
+                        source: source.clone(),
+                        kind,
+                        children: next,
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Document => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Document query helpers
+// ---------------------------------------------------------------------------
+
+/// Collects all headings in document order with their level, resolved ID, and plain text.
+pub fn Document.headings(doc: Document) -> Vec<HeadingInfo> {
+    let out: Vec<HeadingInfo> = []
+    for i in 0u64..doc.blocks.len() {
+        if doc.blocks[i].kind is .Heading { level, id, inlines, .. } {
+            let txt: str = inline_list_plain_text(doc, inlines)
+            out.push(HeadingInfo { level, id: id.clone(), text: txt, block_id: i })
+        }
+    }
+    out
+}
+
+/// Collects all links in document order with destination, link kind, and anchor plain text.
+pub fn Document.links(doc: Document) -> Vec<LinkInfo> {
+    let out: Vec<LinkInfo> = []
+    for i in 0u64..doc.inlines.len() {
+        if doc.inlines[i].kind is .Link { destination, kind, children } {
+            let txt: str = inline_list_plain_text(doc, children)
+            out.push(LinkInfo { destination: destination.clone(), text: txt, kind })
+        }
+    }
+    out
+}
+
+/// Extracts plain text across an inline node index list.
+priv fn inline_list_plain_text(doc: Document, ids: Vec<u64>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for id in ids {
+        collect_inline_plain_text(doc, id, mut out, 0u64)
+    }
+    bytes_to_str(move out)
+}
+
+priv fn collect_inline_plain_text(doc: Document, id: u64, mut out: std.bytes.Bytes, depth: u64) {
+    if depth >= 128u64 || id >= doc.inlines.len() {
+        return
+    }
+    match doc.inlines[id].kind {
+        .Str { text } | .Verbatim { text } | .Math { text, .. } => out.push_str(text),
+        .Symbol { name } => {
+            out.push_byte(58u8)
+            out.push_str(name)
+            out.push_byte(58u8)
+        },
+        .LeftSingleQuote => out.push_bytes([0xE2u8, 0x80u8, 0x98u8]),
+        .RightSingleQuote => out.push_bytes([0xE2u8, 0x80u8, 0x99u8]),
+        .LeftDoubleQuote => out.push_bytes([0xE2u8, 0x80u8, 0x9Cu8]),
+        .RightDoubleQuote => out.push_bytes([0xE2u8, 0x80u8, 0x9Du8]),
+        .Ellipsis => out.push_bytes([0xE2u8, 0x80u8, 0xA6u8]),
+        .EnDash => out.push_bytes([0xE2u8, 0x80u8, 0x93u8]),
+        .EmDash => out.push_bytes([0xE2u8, 0x80u8, 0x94u8]),
+        .NonBreakingSpace | .Softbreak | .Hardbreak => out.push_byte(32u8),
+        .Emphasis { children }
+        | .Strong { children }
+        | .Mark { children }
+        | .Insert { children }
+        | .Delete { children }
+        | .Superscript { children }
+        | .Subscript { children }
+        | .Span { children }
+        | .Link { children, .. }
+        | .Image { children, .. } => {
+            for cid in children {
+                collect_inline_plain_text(doc, cid, mut out, depth + 1u64)
+            }
+        },
+        .RawInline { .. } | .FootnoteReference { .. } | .DanglingAttributes => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8259 JSON Exporter (`std.json.Writer`)
+// ---------------------------------------------------------------------------
+
+/// Serializes a parsed [[Document]] AST to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn to_json(doc: Document) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("type", "document")
+
+    w.key("blocks")
+    w.begin_array()
+    for bid in doc.root_blocks {
+        write_block_json(doc, bid, mut w, 0u64)
+    }
+    w.end_array()
+
+    w.key("link_definitions")
+    w.begin_array()
+    for ld in doc.link_defs {
+        w.begin_object()
+        w.field_str("label", ld.label)
+        w.field_str("url", ld.url)
+        write_attrs_field_json(mut w, ld.attrs)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("footnotes")
+    w.begin_array()
+    for fd in doc.footnotes {
+        w.begin_object()
+        w.field_str("label", fd.label)
+        write_attrs_field_json(mut w, fd.attrs)
+        w.key("children")
+        w.begin_array()
+        for cid in fd.children {
+            write_block_json(doc, cid, mut w, 0u64)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes a parsed [[Document]] AST to pretty-printed 2-space indented JSON.
+pub fn to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    std.json.format_pretty(to_json(doc))?
+}
+
+/// Convenience method `Document.to_json`.
+pub fn Document.to_json(doc: Document) -> str {
+    to_json(doc)
+}
+
+/// Convenience method `Document.to_json_pretty`.
+pub fn Document.to_json_pretty(doc: Document) -> str fails { std.json.Bad } {
+    to_json_pretty(doc)?
+}
+
+priv fn write_attrs_field_json(mut w: std.json.Writer, attrs: Attributes) {
+    let pairs: Vec<AttributePair> = attrs.canonical_pairs()
+    if pairs.is_empty() {
+        return
+    }
+    w.key("attributes")
+    w.begin_object()
+    for p in pairs {
+        w.field_str(p.key, p.value)
+    }
+    w.end_object()
+}
+
+priv fn write_span_field_json(mut w: std.json.Writer, sp: Span) {
+    w.key("span")
+    w.begin_object()
+    w.field_u64("start", sp.start)
+    w.field_u64("end", sp.end)
+    w.end_object()
+}
+
+priv fn alignment_name(a: Alignment) -> str {
+    match a {
+        .Unspecified => "unspecified",
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+    }
+}
+
+priv fn span_link_type_name(k: SpanLinkType) -> str {
+    match k {
+        .Inline => "inline",
+        .Reference => "reference",
+        .Unresolved => "unresolved",
+    }
+}
+
+priv fn write_block_json(doc: Document, bid: u64, mut w: std.json.Writer, depth: u64) {
+    if depth >= 128u64 || bid >= doc.blocks.len() {
+        w.null()
+        return
+    }
+    let node: BlockNode = doc.blocks[bid].clone()
+    w.begin_object()
+    match node.kind {
+        .Section { id, children } => {
+            w.field_str("type", "section")
+            w.field_str("id", id)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Heading { level, id, has_section, inlines } => {
+            w.field_str("type", "heading")
+            w.field_u64("level", level.to_u64())
+            w.field_str("id", id)
+            w.field_bool("has_section", has_section)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_inline_children_json(doc, inlines, mut w, depth + 1u64)
+        },
+        .Paragraph { inlines } => {
+            w.field_str("type", "paragraph")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_inline_children_json(doc, inlines, mut w, depth + 1u64)
+        },
+        .ThematicBreak => {
+            w.field_str("type", "thematic_break")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+        },
+        .Blockquote { children } => {
+            w.field_str("type", "blockquote")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Div { class, children } => {
+            w.field_str("type", "div")
+            w.field_str("class", class)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .CodeBlock { language, code } => {
+            w.field_str("type", "code_block")
+            w.field_str("language", language)
+            w.field_str("code", code)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+        },
+        .RawBlock { format, content } => {
+            w.field_str("type", "raw_block")
+            w.field_str("format", format)
+            w.field_str("content", content)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+        },
+        .List { kind, tight, items } => {
+            w.field_str("type", "list")
+            w.field_bool("tight", tight)
+            match kind {
+                .Unordered { bullet } => {
+                    w.field_str("list_kind", "unordered")
+                    let b_str: str = match bullet { .Dash => "-", .Star => "*", .Plus => "+" }
+                    w.field_str("bullet", b_str)
+                },
+                .Task { bullet } => {
+                    w.field_str("list_kind", "task")
+                    let b_str: str = match bullet { .Dash => "-", .Star => "*", .Plus => "+" }
+                    w.field_str("bullet", b_str)
+                },
+                .Ordered { numbering, style, start } => {
+                    w.field_str("list_kind", "ordered")
+                    w.field_u64("start", start)
+                    let num_s: str = match numbering {
+                        .Decimal => "decimal",
+                        .AlphaLower => "alpha_lower",
+                        .AlphaUpper => "alpha_upper",
+                        .RomanLower => "roman_lower",
+                        .RomanUpper => "roman_upper",
+                    }
+                    let sty_s: str = match style {
+                        .Period => "period",
+                        .Paren => "paren",
+                        .ParenParen => "paren_paren",
+                    }
+                    w.field_str("numbering", num_s)
+                    w.field_str("style", sty_s)
+                },
+            }
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, items, mut w, depth + 1u64)
+        },
+        .ListItem { children } => {
+            w.field_str("type", "list_item")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .TaskListItem { checked, children } => {
+            w.field_str("type", "task_list_item")
+            w.field_bool("checked", checked)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .DescriptionList { items } => {
+            w.field_str("type", "description_list")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, items, mut w, depth + 1u64)
+        },
+        .DescriptionTerm { inlines } => {
+            w.field_str("type", "description_term")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_inline_children_json(doc, inlines, mut w, depth + 1u64)
+        },
+        .DescriptionDetails { children } => {
+            w.field_str("type", "description_details")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Table { caption, caption_attrs, rows } => {
+            w.field_str("type", "table")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            if caption is .Some(cap_inlines) {
+                w.key("caption")
+                w.begin_object()
+                write_attrs_field_json(mut w, caption_attrs)
+                write_inline_children_json(doc, cap_inlines, mut w, depth + 1u64)
+                w.end_object()
+            }
+            w.key("rows")
+            w.begin_array()
+            for rid in rows {
+                write_block_json(doc, rid, mut w, depth + 1u64)
+            }
+            w.end_array()
+        },
+        .TableRow { head, cells } => {
+            w.field_str("type", "table_row")
+            w.field_bool("head", head)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            w.key("cells")
+            w.begin_array()
+            for cid in cells {
+                write_block_json(doc, cid, mut w, depth + 1u64)
+            }
+            w.end_array()
+        },
+        .TableCell { alignment, head, inlines } => {
+            w.field_str("type", "table_cell")
+            w.field_bool("head", head)
+            w.field_str("alignment", alignment_name(alignment))
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_inline_children_json(doc, inlines, mut w, depth + 1u64)
+        },
+        .LinkDefinition { label, url } => {
+            w.field_str("type", "link_definition")
+            w.field_str("label", label)
+            w.field_str("url", url)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+        },
+        .Footnote { label, children } => {
+            w.field_str("type", "footnote")
+            w.field_str("label", label)
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+            write_block_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .DanglingAttributes => {
+            w.field_str("type", "attributes")
+            write_attrs_field_json(mut w, node.attrs)
+            write_span_field_json(mut w, node.span)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_block_children_json(doc: Document, ids: Vec<u64>, mut w: std.json.Writer, depth: u64) {
+    w.key("children")
+    w.begin_array()
+    for cid in ids {
+        write_block_json(doc, cid, mut w, depth)
+    }
+    w.end_array()
+}
+
+priv fn write_inline_children_json(doc: Document, ids: Vec<u64>, mut w: std.json.Writer, depth: u64) {
+    w.key("children")
+    w.begin_array()
+    for iid in ids {
+        write_inline_json(doc, iid, mut w, depth)
+    }
+    w.end_array()
+}
+
+priv fn write_inline_json(doc: Document, iid: u64, mut w: std.json.Writer, depth: u64) {
+    if depth >= 128u64 || iid >= doc.inlines.len() {
+        w.null()
+        return
+    }
+    let node: InlineNode = doc.inlines[iid].clone()
+    w.begin_object()
+    match node.kind {
+        .Str { text } => {
+            w.field_str("type", "str")
+            w.field_str("text", text)
+        },
+        .Emphasis { children } => {
+            w.field_str("type", "emphasis")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Strong { children } => {
+            w.field_str("type", "strong")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Mark { children } => {
+            w.field_str("type", "mark")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Insert { children } => {
+            w.field_str("type", "insert")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Delete { children } => {
+            w.field_str("type", "delete")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Superscript { children } => {
+            w.field_str("type", "superscript")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Subscript { children } => {
+            w.field_str("type", "subscript")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Span { children } => {
+            w.field_str("type", "span")
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Verbatim { text } => {
+            w.field_str("type", "verbatim")
+            w.field_str("text", text)
+            write_attrs_field_json(mut w, node.attrs)
+        },
+        .Math { display, text } => {
+            w.field_str("type", "math")
+            w.field_bool("display", display)
+            w.field_str("text", text)
+            write_attrs_field_json(mut w, node.attrs)
+        },
+        .RawInline { format, content } => {
+            w.field_str("type", "raw_inline")
+            w.field_str("format", format)
+            w.field_str("content", content)
+        },
+        .Link { destination, kind, children } => {
+            w.field_str("type", "link")
+            w.field_str("destination", destination)
+            let lk_str: str = match kind {
+                .Span { kind: sk } => span_link_type_name(sk),
+                .AutoLink => "autolink",
+                .Email => "email",
+            }
+            w.field_str("link_type", lk_str)
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .Image { source, kind, children } => {
+            w.field_str("type", "image")
+            w.field_str("source", source)
+            w.field_str("link_type", span_link_type_name(kind))
+            write_attrs_field_json(mut w, node.attrs)
+            write_inline_children_json(doc, children, mut w, depth + 1u64)
+        },
+        .FootnoteReference { label } => {
+            w.field_str("type", "footnote_reference")
+            w.field_str("label", label)
+        },
+        .Symbol { name } => {
+            w.field_str("type", "symbol")
+            w.field_str("name", name)
+        },
+        .LeftSingleQuote => w.field_str("type", "left_single_quote"),
+        .RightSingleQuote => w.field_str("type", "right_single_quote"),
+        .LeftDoubleQuote => w.field_str("type", "left_double_quote"),
+        .RightDoubleQuote => w.field_str("type", "right_double_quote"),
+        .Ellipsis => w.field_str("type", "ellipsis"),
+        .EnDash => w.field_str("type", "en_dash"),
+        .EmDash => w.field_str("type", "em_dash"),
+        .NonBreakingSpace => w.field_str("type", "nbsp"),
+        .Softbreak => w.field_str("type", "softbreak"),
+        .Hardbreak => w.field_str("type", "hardbreak"),
+        .DanglingAttributes => {
+            w.field_str("type", "attributes")
+            write_attrs_field_json(mut w, node.attrs)
+        },
+    }
+    w.end_object()
+}

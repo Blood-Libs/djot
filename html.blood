@@ -1,0 +1,944 @@
+/// HTML5 renderer for Djot documents and event streams.
+namespace djot
+
+/// Options controlling HTML5 rendering of Djot documents and events.
+@derive(Eq, Show)
+pub struct HtmlOptions {
+    /// Wrap top-level headings in `<section id="...">` elements (default `true`).
+    pub wrap_sections: bool = true,
+    /// Wrap table header and body rows in `<thead>` / `<tbody>` elements (default `true`).
+    pub table_sections: bool = true,
+    /// Emit attributes in deterministic canonical order (`id`, `class`, then remaining keys)
+    /// rather than source first-seen order (default `true`).
+    pub canonical_attr_order: bool = true,
+    /// Pass through raw `=html` blocks and inlines verbatim; when `false`, suppress them (default `true`).
+    pub allow_raw_html: bool = true,
+    /// Strip dangerous URL schemes (`javascript:`, `vbscript:`, `data:`) on links and images (default `false`).
+    pub sanitize_urls: bool = false,
+    /// Omit newlines and indentation between block elements (default `false`).
+    pub minified: bool = false,
+    /// Indentation unit repeated per block container depth (default `""` -> newlines only).
+    pub indent_str: str = "",
+    /// Starting indentation level (default `0`).
+    pub initial_indent: u64 = 0u64,
+}
+
+/// Returns default HTML5 rendering options.
+pub fn HtmlOptions.default() -> HtmlOptions {
+    HtmlOptions {
+        wrap_sections: true,
+        table_sections: true,
+        canonical_attr_order: true,
+        allow_raw_html: true,
+        sanitize_urls: false,
+        minified: false,
+        indent_str: "",
+        initial_indent: 0u64,
+    }
+}
+
+/// Returns options matching upstream `hellux/jotdown` HTML output byte-for-byte
+/// (no `<thead>`/`<tbody>` wrappers, source-order attributes).
+pub fn HtmlOptions.jotdown_compat() -> HtmlOptions {
+    HtmlOptions {
+        table_sections: false,
+        canonical_attr_order: false,
+        ..HtmlOptions.default()
+    }
+}
+
+/// Returns minified HTML options (no inter-block whitespace).
+pub fn HtmlOptions.minified() -> HtmlOptions {
+    HtmlOptions {
+        minified: true,
+        ..HtmlOptions.default()
+    }
+}
+
+/// Returns indented HTML options using `indent_str` per block depth starting at `initial_indent`.
+pub fn HtmlOptions.indented(indent_str: str, initial_indent: u64) -> HtmlOptions {
+    HtmlOptions {
+        indent_str: indent_str.clone(),
+        initial_indent,
+        ..HtmlOptions.default()
+    }
+}
+
+/// Returns hardened safe HTML options (raw `=html` disabled, dangerous URLs stripped).
+pub fn HtmlOptions.safe() -> HtmlOptions {
+    HtmlOptions {
+        allow_raw_html: false,
+        sanitize_urls: true,
+        ..HtmlOptions.default()
+    }
+}
+
+/// Renders Djot source text directly to HTML5 using default options.
+pub fn render_html(src: str) -> str {
+    let doc: Document = parse(src)
+    document_to_html(doc)
+}
+
+/// Renders Djot source text to HTML5 using custom parse and HTML options.
+pub fn render_html_with_options(src: str, parse_opts: ParseOptions, html_opts: HtmlOptions) -> str {
+    let doc: Document = parse_with_options(src, parse_opts)
+    document_to_html_with_options(doc, html_opts)
+}
+
+/// Renders a parsed [[Document]] to HTML5 using default options.
+pub fn document_to_html(doc: Document) -> str {
+    document_to_html_with_options(doc, HtmlOptions.default())
+}
+
+/// Renders a parsed [[Document]] to HTML5 using custom [[HtmlOptions]].
+pub fn document_to_html_with_options(doc: Document, opts: HtmlOptions) -> str {
+    events_to_html(doc.events, opts)
+}
+
+/// Convenience method `Document.to_html`.
+pub fn Document.to_html(doc: Document) -> str {
+    document_to_html(doc)
+}
+
+/// Convenience method `Document.to_html_with`.
+pub fn Document.to_html_with(doc: Document, opts: HtmlOptions) -> str {
+    document_to_html_with_options(doc, opts)
+}
+
+/// Renders a Djot [[Event]] stream to HTML5 using custom [[HtmlOptions]].
+pub fn events_to_html(events: Vec<Event>, opts: HtmlOptions) -> str {
+    let r: HtmlRenderer = HtmlRenderer.new(opts)
+    for ev in events {
+        r.push_event(ev)
+    }
+    bytes_to_str(move r.out)
+}
+
+/// Escapes `&`, `<`, and `>` in HTML text content.
+pub fn escape_html_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    write_escaped(mut out, s, false)
+    bytes_to_str(move out)
+}
+
+/// Escapes `&`, `<`, `>`, and `"` in HTML attribute values.
+pub fn escape_html_attr(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    write_escaped(mut out, s, true)
+    bytes_to_str(move out)
+}
+
+/// Returns `true` if `url` does not use a dangerous executable URI scheme
+/// (`javascript:`, `vbscript:`, `data:`), ignoring leading whitespace/control bytes and ASCII case.
+pub fn is_safe_url(url: str) -> bool {
+    let len: u64 = url.len()
+    let i: u64 = 0u64
+    // Skip leading ASCII whitespace and control characters (`<= 0x20`).
+    while i < len && url.byte(i) <= 32u8 {
+        i += 1u64
+    }
+    // Extract scheme prefix up to first `:` (stopping early on `/`, `?`, `#`).
+    let scheme_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_colon: bool = false
+    while i < len {
+        let b: u8 = url.byte(i)
+        if b == 58u8 { // ':'
+            has_colon = true
+            break
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 { // '/', '?', '#'
+            return true
+        }
+        // Ignore embedded ASCII whitespace/control characters that browsers strip in schemes.
+        if b > 32u8 {
+            let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            scheme_bytes.push_byte(lower)
+        }
+        i += 1u64
+    }
+    if !has_colon {
+        return true
+    }
+    let scheme: str = bytes_to_str(move scheme_bytes)
+    !(scheme == "javascript" || scheme == "vbscript" || scheme == "data")
+}
+
+// ---------------------------------------------------------------------------
+// Internal HTML5 renderer state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RawMode {
+    None,
+    Html,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TableSecState {
+    None,
+    InHead,
+    InBody,
+}
+
+priv struct OpenFootnote {
+    priv label: str,
+    priv events: Vec<Event>,
+}
+
+priv struct PendingSection {
+    priv id: str,
+    priv attrs: Attributes,
+}
+
+priv struct HtmlRenderer {
+    priv opts: HtmlOptions,
+    priv out: std.bytes.Bytes,
+    priv depth: u64,
+    priv raw: RawMode,
+    priv img_alt_depth: u64,
+    priv list_tightness: Vec<bool>,
+    priv table_sections: Vec<TableSecState>,
+    priv pending_section: Option<PendingSection>,
+    priv first_line: bool,
+    priv ignore: bool,
+    priv open_footnotes: Vec<OpenFootnote>,
+    priv fn_refs: Vec<str>,
+    priv fn_defs: std.SecureMap<str, Vec<Event>>,
+    priv fn_emitted: u64,
+}
+
+priv fn HtmlRenderer.new(opts: HtmlOptions) -> HtmlRenderer {
+    let init_depth: u64 = if opts.minified { 0u64 } else { opts.initial_indent }
+    HtmlRenderer {
+        opts: opts.clone(),
+        out: std.bytes.Bytes.with_capacity(256u64),
+        depth: init_depth,
+        raw: .None,
+        img_alt_depth: 0u64,
+        list_tightness: [],
+        table_sections: [],
+        pending_section: .None,
+        first_line: true,
+        ignore: false,
+        open_footnotes: [],
+        fn_refs: [],
+        fn_defs: new_secure_map(),
+        fn_emitted: 0u64,
+    }
+}
+
+priv fn HtmlRenderer.write_indent(mut r: HtmlRenderer) {
+    if r.opts.minified || r.opts.indent_str.is_empty() {
+        return
+    }
+    for _ in 0u64..r.depth {
+        r.out.push_str(r.opts.indent_str)
+    }
+}
+
+priv fn HtmlRenderer.block_line(mut r: HtmlRenderer, depth_delta: i64) {
+    if r.opts.minified {
+        return
+    }
+    if !r.first_line {
+        r.out.push_byte(10u8)
+    }
+    if depth_delta < 0i64 {
+        let dec: u64 = (0i64 - depth_delta).to_u64()
+        if r.depth >= dec {
+            r.depth -= dec
+        } else {
+            r.depth = 0u64
+        }
+    }
+    r.write_indent()
+    if depth_delta > 0i64 {
+        r.depth += depth_delta.to_u64()
+    }
+}
+
+priv fn HtmlRenderer.in_tight_list(r: HtmlRenderer) -> bool {
+    let n: u64 = r.list_tightness.len()
+    n > 0u64 && r.list_tightness[n - 1u64]
+}
+
+priv fn HtmlRenderer.footnote_ref_number(mut r: HtmlRenderer, label: str) -> u64 {
+    for i in 0u64..r.fn_refs.len() {
+        if r.fn_refs[i] == label {
+            return i + 1u64
+        }
+    }
+    r.fn_refs.push(label.clone())
+    r.fn_refs.len()
+}
+
+priv fn HtmlRenderer.push_event(mut r: HtmlRenderer, ev: Event) {
+    // Capture footnote definition bodies (including nested footnote definitions).
+    if ev is .Start { container: .Footnote { label }, .. } {
+        r.open_footnotes.push(OpenFootnote { label: label.clone(), events: [] })
+        return
+    }
+    if !r.open_footnotes.is_empty() {
+        if ev is .End { container: .Footnote { .. }, .. } {
+            if pop_opt(mut r.open_footnotes) is .Some(done_fn) {
+                r.fn_defs.insert(move done_fn.label, move done_fn.events)
+            }
+        } else {
+            let last_i: u64 = r.open_footnotes.len() - 1u64
+            r.open_footnotes[last_i].events.push(ev.clone())
+        }
+        return
+    }
+
+    if ev is .Start { container: .LinkDefinition { .. }, .. } {
+        r.ignore = true
+        return
+    }
+    if ev is .End { container: .LinkDefinition { .. }, .. } {
+        r.ignore = false
+        return
+    }
+    if r.ignore {
+        return
+    }
+
+    match ev {
+        .Start { container, attrs, .. } => {
+            if !r.render_start(container, attrs) {
+                return
+            }
+        },
+        .End { container, .. } => {
+            if !r.render_end(container) {
+                return
+            }
+        },
+        .Str { text, .. } => {
+            match r.raw {
+                .None => {
+                    if r.img_alt_depth > 0u64 {
+                        write_escaped(mut r.out, text, true)
+                    } else {
+                        write_escaped(mut r.out, text, false)
+                    }
+                },
+                .Html => r.out.push_str(text),
+                .Other => {},
+            }
+        },
+        .FootnoteReference { label, .. } => {
+            let num: u64 = r.footnote_ref_number(label)
+            if r.img_alt_depth == 0u64 {
+                r.out.push_str("<a id=\"fnref")
+                r.out.push_u64(num)
+                r.out.push_str("\" href=\"#fn")
+                r.out.push_u64(num)
+                r.out.push_str("\" role=\"doc-noteref\"><sup>")
+                r.out.push_u64(num)
+                r.out.push_str("</sup></a>")
+            }
+        },
+        .Symbol { name, .. } => {
+            r.out.push_byte(58u8) // ':'
+            write_escaped(mut r.out, name, r.img_alt_depth > 0u64)
+            r.out.push_byte(58u8) // ':'
+        },
+        .LeftSingleQuote { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x98u8]), // ‘
+        .RightSingleQuote { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x99u8]), // ’
+        .LeftDoubleQuote { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x9Cu8]), // “
+        .RightDoubleQuote { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x9Du8]), // ”
+        .Ellipsis { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0xA6u8]), // …
+        .EnDash { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x93u8]), // –
+        .EmDash { .. } => r.out.push_bytes([0xE2u8, 0x80u8, 0x94u8]), // —
+        .NonBreakingSpace { .. } => {
+            if r.img_alt_depth > 0u64 {
+                r.out.push_bytes([0xC2u8, 0xA0u8])
+            } else {
+                r.out.push_str("&nbsp;")
+            }
+        },
+        .Hardbreak { .. } => {
+            if r.img_alt_depth > 0u64 {
+                r.out.push_byte(10u8)
+            } else {
+                r.out.push_str("<br>")
+                r.block_line(0i64)
+            }
+        },
+        .Softbreak { .. } => {
+            r.out.push_byte(10u8)
+            r.write_indent()
+        },
+        .Escape { .. } | .Blankline { .. } | .Attributes { .. } => {},
+        .ThematicBreak { attrs, .. } => {
+            r.block_line(0i64)
+            r.out.push_str("<hr")
+            let pairs: Vec<AttributePair> = if r.opts.canonical_attr_order {
+                attrs.canonical_pairs()
+            } else {
+                attrs.unique_pairs()
+            }
+            for p in pairs {
+                r.out.push_byte(32u8)
+                r.out.push_str(p.key)
+                r.out.push_str("=\"")
+                write_escaped(mut r.out, p.value, true)
+                r.out.push_byte(34u8)
+            }
+            r.out.push_byte(62u8)
+        },
+    }
+    r.first_line = false
+}
+
+priv fn HtmlRenderer.render_start(mut r: HtmlRenderer, c: Container, attrs: Attributes) -> bool {
+    // Handle `wrap_sections: false`: suppress `<section>` and forward id/attrs to the heading.
+    if !r.opts.wrap_sections {
+        if c is .Section { id } {
+            r.pending_section = .Some(PendingSection { id: id.clone(), attrs: attrs.clone() })
+            return false
+        }
+    }
+
+    // Handle `table_sections: true` transitions (`<thead>` / `<tbody>`) before `<tr`.
+    if r.opts.table_sections {
+        if c is .TableRow { head } {
+            let t_len: u64 = r.table_sections.len()
+            if t_len > 0u64 {
+                let st: TableSecState = r.table_sections[t_len - 1u64]
+                if head {
+                    if st is .InBody {
+                        r.block_line(-1i64)
+                        r.out.push_str("</tbody>")
+                    }
+                    if !(st is .InHead) {
+                        r.block_line(1i64)
+                        r.out.push_str("<thead>")
+                        r.table_sections[t_len - 1u64] = .InHead
+                        r.first_line = false
+                    }
+                } else {
+                    if st is .InHead {
+                        r.block_line(-1i64)
+                        r.out.push_str("</thead>")
+                    }
+                    if !(st is .InBody) {
+                        r.block_line(1i64)
+                        r.out.push_str("<tbody>")
+                        r.table_sections[t_len - 1u64] = .InBody
+                        r.first_line = false
+                    }
+                }
+            }
+        }
+    }
+
+    if c.is_block() {
+        let delta: i64 = if c.is_block_container() { 1i64 } else { 0i64 }
+        r.block_line(delta)
+    }
+
+    if r.img_alt_depth > 0u64 && !(c is .Image { .. }) {
+        return false
+    }
+
+    // Merge forwarded section attrs when `wrap_sections == false`.
+    let eff_attrs: Attributes = attrs.clone()
+    let eff_heading_id: Option<str> = .None
+    if !r.opts.wrap_sections {
+        if c is .Heading { has_section: true, id, .. } {
+            if r.pending_section is .Some(ps) {
+                let merged: Attributes = ps.attrs.clone()
+                merged.extend_from(eff_attrs)
+                eff_attrs = merged
+                eff_heading_id = .Some(ps.id.clone())
+                r.pending_section = .None
+            } else {
+                eff_heading_id = .Some(id.clone())
+            }
+        }
+    }
+
+    match c {
+        .Document => return false,
+        .Blockquote => r.out.push_str("<blockquote"),
+        .List { kind, tight } => {
+            r.list_tightness.push(tight)
+            match kind {
+                .Unordered { .. } | .Task { .. } => r.out.push_str("<ul"),
+                .Ordered { numbering, start, .. } => {
+                    r.out.push_str("<ol")
+                    if start != 1u64 {
+                        r.out.push_str(" start=\"")
+                        r.out.push_u64(start)
+                        r.out.push_byte(34u8)
+                    }
+                    match numbering {
+                        .Decimal => {},
+                        .AlphaLower => r.out.push_str(" type=\"a\""),
+                        .AlphaUpper => r.out.push_str(" type=\"A\""),
+                        .RomanLower => r.out.push_str(" type=\"i\""),
+                        .RomanUpper => r.out.push_str(" type=\"I\""),
+                    }
+                },
+            }
+        },
+        .ListItem | .TaskListItem { .. } => r.out.push_str("<li"),
+        .DescriptionList => r.out.push_str("<dl"),
+        .DescriptionDetails => r.out.push_str("<dd"),
+        .Footnote { .. } => return false,
+        .Table => {
+            if r.opts.table_sections {
+                r.table_sections.push(.None)
+            }
+            r.out.push_str("<table")
+        },
+        .TableRow { .. } => r.out.push_str("<tr"),
+        .Section { .. } => r.out.push_str("<section"),
+        .Div { .. } => r.out.push_str("<div"),
+        .Paragraph => {
+            if r.in_tight_list() {
+                return false
+            }
+            r.out.push_str("<p")
+        },
+        .Heading { level, .. } => {
+            let h_lvl: u64 = clamp_heading_level(level)
+            r.out.push_str("<h")
+            r.out.push_u64(h_lvl)
+        },
+        .TableCell { head: false, .. } => r.out.push_str("<td"),
+        .TableCell { head: true, .. } => r.out.push_str("<th"),
+        .Caption => r.out.push_str("<caption"),
+        .DescriptionTerm => r.out.push_str("<dt"),
+        .CodeBlock { .. } => r.out.push_str("<pre"),
+        .Span | .Math { .. } => r.out.push_str("<span"),
+        .Link { destination, kind } => {
+            let unresolved: bool = kind is .Span { kind: .Unresolved }
+            let blocked: bool = r.opts.sanitize_urls && !(kind is .Email) && !is_safe_url(destination)
+            if unresolved || blocked {
+                r.out.push_str("<a")
+            } else {
+                r.out.push_str("<a href=\"")
+                if kind is .Email {
+                    r.out.push_str("mailto:")
+                }
+                write_escaped(mut r.out, destination, true)
+                r.out.push_byte(34u8)
+            }
+        },
+        .Image { .. } => {
+            r.img_alt_depth += 1u64
+            if r.img_alt_depth == 1u64 {
+                r.out.push_str("<img")
+            } else {
+                return false
+            }
+        },
+        .Verbatim => r.out.push_str("<code"),
+        .RawBlock { format } | .RawInline { format } => {
+            if format == "html" && r.opts.allow_raw_html {
+                r.raw = .Html
+            } else {
+                r.raw = .Other
+            }
+            return false
+        },
+        .Subscript => r.out.push_str("<sub"),
+        .Superscript => r.out.push_str("<sup"),
+        .Insert => r.out.push_str("<ins"),
+        .Delete => r.out.push_str("<del"),
+        .Strong => r.out.push_str("<strong"),
+        .Emphasis => r.out.push_str("<em"),
+        .Mark => r.out.push_str("<mark"),
+        .LinkDefinition { .. } => return false,
+    }
+
+    // Write merged attributes (explicit + automatic id/class).
+    let auto_id: Option<str> = match c {
+        .Section { id } => .Some(id.clone()),
+        .Heading { has_section: false, id, .. } => .Some(id.clone()),
+        .Heading { has_section: true, .. } => eff_heading_id,
+        _ => .None,
+    }
+    let auto_cls: str = container_auto_class(c)
+    write_container_attrs(mut r.out, eff_attrs, auto_id, auto_cls, r.opts.canonical_attr_order, r.opts.sanitize_urls)
+
+    // Write opening tag suffix (`>`, alignment style, `<code class=...>`, math delimiters, checkbox).
+    match c {
+        .TableCell { alignment, .. } => {
+            match alignment {
+                .Unspecified => r.out.push_byte(62u8),
+                .Left => r.out.push_str(" style=\"text-align: left;\">"),
+                .Center => r.out.push_str(" style=\"text-align: center;\">"),
+                .Right => r.out.push_str(" style=\"text-align: right;\">"),
+            }
+        },
+        .CodeBlock { language } => {
+            if language.is_empty() {
+                r.out.push_str("><code>")
+            } else {
+                r.out.push_str("><code class=\"language-")
+                write_escaped(mut r.out, language, true)
+                r.out.push_str("\">")
+            }
+        },
+        .Image { .. } => {
+            if r.img_alt_depth == 1u64 {
+                r.out.push_str(" alt=\"")
+            }
+        },
+        .Math { display } => {
+            if display {
+                r.out.push_str(">\\[")
+            } else {
+                r.out.push_str(">\\(")
+            }
+        },
+        .TaskListItem { checked } => {
+            r.out.push_byte(62u8)
+            r.first_line = false
+            r.block_line(0i64)
+            if checked {
+                r.out.push_str("<input disabled=\"\" type=\"checkbox\" checked=\"\"/>")
+            } else {
+                r.out.push_str("<input disabled=\"\" type=\"checkbox\"/>")
+            }
+        },
+        _ => r.out.push_byte(62u8),
+    }
+    true
+}
+
+priv fn HtmlRenderer.render_end(mut r: HtmlRenderer, c: Container) -> bool {
+    if !r.opts.wrap_sections {
+        if c is .Section { .. } {
+            r.pending_section = .None
+            return false
+        }
+    }
+
+    if r.opts.table_sections {
+        if c is .Table {
+            if pop_opt(mut r.table_sections) is .Some(st) {
+                match st {
+                    .InHead => {
+                        r.block_line(-1i64)
+                        r.out.push_str("</thead>")
+                    },
+                    .InBody => {
+                        r.block_line(-1i64)
+                        r.out.push_str("</tbody>")
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    if c.is_block_container() {
+        r.block_line(-1i64)
+    }
+
+    if r.img_alt_depth > 0u64 && !(c is .Image { .. }) {
+        return false
+    }
+
+    match c {
+        .Document => {
+            r.render_epilogue()
+            return false
+        },
+        .Blockquote => r.out.push_str("</blockquote>"),
+        .List { kind, .. } => {
+            let _ = pop_opt(mut r.list_tightness)
+            match kind {
+                .Unordered { .. } | .Task { .. } => r.out.push_str("</ul>"),
+                .Ordered { .. } => r.out.push_str("</ol>"),
+            }
+        },
+        .ListItem | .TaskListItem { .. } => r.out.push_str("</li>"),
+        .DescriptionList => r.out.push_str("</dl>"),
+        .DescriptionDetails => r.out.push_str("</dd>"),
+        .Footnote { .. } => {},
+        .Table => r.out.push_str("</table>"),
+        .TableRow { .. } => r.out.push_str("</tr>"),
+        .Section { .. } => r.out.push_str("</section>"),
+        .Div { .. } => r.out.push_str("</div>"),
+        .Paragraph => {
+            if r.in_tight_list() {
+                return false
+            }
+            if r.fn_emitted == 0u64 {
+                r.out.push_str("</p>")
+            }
+        },
+        .Heading { level, .. } => {
+            let h_lvl: u64 = clamp_heading_level(level)
+            r.out.push_str("</h")
+            r.out.push_u64(h_lvl)
+            r.out.push_byte(62u8)
+        },
+        .TableCell { head: false, .. } => r.out.push_str("</td>"),
+        .TableCell { head: true, .. } => r.out.push_str("</th>"),
+        .Caption => r.out.push_str("</caption>"),
+        .DescriptionTerm => r.out.push_str("</dt>"),
+        .CodeBlock { .. } => r.out.push_str("</code></pre>"),
+        .Span => r.out.push_str("</span>"),
+        .Link { .. } => r.out.push_str("</a>"),
+        .Image { source, .. } => {
+            if r.img_alt_depth == 1u64 {
+                let allow_src: bool = !source.is_empty() && (!r.opts.sanitize_urls || is_safe_url(source))
+                if allow_src {
+                    r.out.push_str("\" src=\"")
+                    write_escaped(mut r.out, source, true)
+                }
+                r.out.push_str("\">")
+            }
+            if r.img_alt_depth > 0u64 {
+                r.img_alt_depth -= 1u64
+            }
+        },
+        .Verbatim => r.out.push_str("</code>"),
+        .Math { display } => {
+            if display {
+                r.out.push_str("\\]</span>")
+            } else {
+                r.out.push_str("\\)</span>")
+            }
+        },
+        .RawBlock { .. } | .RawInline { .. } => {
+            r.raw = .None
+        },
+        .Subscript => r.out.push_str("</sub>"),
+        .Superscript => r.out.push_str("</sup>"),
+        .Insert => r.out.push_str("</ins>"),
+        .Delete => r.out.push_str("</del>"),
+        .Strong => r.out.push_str("</strong>"),
+        .Emphasis => r.out.push_str("</em>"),
+        .Mark => r.out.push_str("</mark>"),
+        .LinkDefinition { .. } => {},
+    }
+    true
+}
+
+priv fn HtmlRenderer.render_epilogue(mut r: HtmlRenderer) {
+    if !r.fn_refs.is_empty() {
+        r.block_line(0i64)
+        r.out.push_str("<section role=\"doc-endnotes\">")
+        r.first_line = false
+        r.block_line(0i64)
+        r.out.push_str("<hr>")
+        r.block_line(0i64)
+        r.out.push_str("<ol>")
+
+        while r.fn_emitted < r.fn_refs.len() {
+            let label: str = r.fn_refs[r.fn_emitted].clone()
+            r.fn_emitted += 1u64
+            let number: u64 = r.fn_emitted
+
+            r.block_line(0i64)
+            r.out.push_str("<li id=\"fn")
+            r.out.push_u64(number)
+            r.out.push_str("\">")
+
+            let fn_events: Option<Vec<Event>> = r.fn_defs.remove(label)
+            let unclosed_para: bool = false
+            if fn_events is .Some(evs) {
+                for ev in evs {
+                    if ev is .Blankline { .. } | .Escape { .. } {
+                        continue
+                    }
+                    if unclosed_para {
+                        r.out.push_str("</p>")
+                        unclosed_para = false
+                    }
+                    let is_para_end: bool = ev is .End { container: .Paragraph, .. }
+                    r.push_event(ev)
+                    unclosed_para = is_para_end && !r.in_tight_list()
+                }
+            }
+
+            if !unclosed_para {
+                r.block_line(0i64)
+                r.out.push_str("<p>")
+            }
+            r.out.push_str("<a href=\"#fnref")
+            r.out.push_u64(number)
+            r.out.push_str("\" role=\"doc-backlink\">")
+            // Backlink arrow U+21A9 + text presentation selector U+FE0E ("↩︎").
+            r.out.push_bytes([0xE2u8, 0x86u8, 0xA9u8, 0xEFu8, 0xB8u8, 0x8Eu8])
+            r.out.push_str("</a></p>")
+
+            r.block_line(0i64)
+            r.out.push_str("</li>")
+        }
+
+        r.block_line(0i64)
+        r.out.push_str("</ol>")
+        r.block_line(0i64)
+        r.out.push_str("</section>")
+    }
+
+    if !r.opts.minified {
+        r.out.push_byte(10u8)
+    }
+}
+
+priv fn clamp_heading_level(level: u16) -> u64 {
+    let v: u64 = level.to_u64()
+    if v < 1u64 {
+        1u64
+    } else if v > 6u64 {
+        6u64
+    } else {
+        v
+    }
+}
+
+priv fn container_auto_class(c: Container) -> str {
+    match c {
+        .List { kind: .Task { .. }, .. } => "task-list",
+        .Math { display: false } => "math inline",
+        .Math { display: true } => "math display",
+        .Div { class } => class.clone(),
+        _ => "",
+    }
+}
+
+priv fn write_container_attrs(
+    mut out: std.bytes.Bytes,
+    attrs: Attributes,
+    auto_id: Option<str>,
+    auto_cls: str,
+    canonical_order: bool,
+    sanitize_urls: bool,
+) {
+    if canonical_order {
+        let pairs: Vec<AttributePair> = attrs.canonical_pairs()
+        let explicit_id: Option<str> = .None
+        let explicit_cls: Option<str> = .None
+        let others: Vec<AttributePair> = []
+        for p in pairs {
+            if p.key == "id" {
+                explicit_id = .Some(p.value.clone())
+            } else if p.key == "class" {
+                explicit_cls = .Some(p.value.clone())
+            } else if !(sanitize_urls && (p.key == "href" || p.key == "src") && !is_safe_url(p.value)) {
+                others.push(p.clone())
+            }
+        }
+
+        // 1. `id`
+        let final_id: Option<str> = match explicit_id {
+            .Some(v) => .Some(v),
+            .None => auto_id,
+        }
+        if final_id is .Some(id_val) {
+            out.push_str(" id=\"")
+            write_escaped(mut out, id_val, true)
+            out.push_byte(34u8)
+        }
+
+        // 2. `class`
+        match explicit_cls {
+            .Some(cls_val) => {
+                out.push_str(" class=\"")
+                write_escaped(mut out, cls_val, true)
+                if !auto_cls.is_empty() {
+                    if !cls_val.is_empty() {
+                        out.push_byte(32u8)
+                    }
+                    write_escaped(mut out, auto_cls, true)
+                }
+                out.push_byte(34u8)
+            },
+            .None => {
+                if !auto_cls.is_empty() {
+                    out.push_str(" class=\"")
+                    write_escaped(mut out, auto_cls, true)
+                    out.push_byte(34u8)
+                }
+            },
+        }
+
+        // 3. Remaining keys in deterministic first-seen order.
+        for p in others {
+            out.push_byte(32u8)
+            out.push_str(p.key)
+            out.push_str("=\"")
+            write_escaped(mut out, p.value, true)
+            out.push_byte(34u8)
+        }
+    } else {
+        // Source-order attribute rendering (matching `jotdown::html::Renderer`).
+        let id_written: bool = false
+        let cls_written: bool = false
+        let pairs: Vec<AttributePair> = attrs.unique_pairs()
+        for p in pairs {
+            if sanitize_urls && (p.key == "href" || p.key == "src") && !is_safe_url(p.value) {
+                continue
+            }
+            out.push_byte(32u8)
+            out.push_str(p.key)
+            out.push_str("=\"")
+            write_escaped(mut out, p.value, true)
+            if p.key == "class" {
+                cls_written = true
+                if !auto_cls.is_empty() {
+                    if !p.value.is_empty() {
+                        out.push_byte(32u8)
+                    }
+                    write_escaped(mut out, auto_cls, true)
+                }
+            } else if p.key == "id" {
+                id_written = true
+            }
+            out.push_byte(34u8)
+        }
+        if !id_written {
+            if auto_id is .Some(id_val) {
+                out.push_str(" id=\"")
+                write_escaped(mut out, id_val, true)
+                out.push_byte(34u8)
+            }
+        }
+        if !cls_written && !auto_cls.is_empty() {
+            out.push_str(" class=\"")
+            write_escaped(mut out, auto_cls, true)
+            out.push_byte(34u8)
+        }
+    }
+}
+
+priv fn write_escaped(mut out: std.bytes.Bytes, s: str, escape_quotes: bool) {
+    let len: u64 = s.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = s.byte(i)
+        let ent: str = if b == 60u8 {
+            "&lt;"
+        } else if b == 62u8 {
+            "&gt;"
+        } else if b == 38u8 {
+            "&amp;"
+        } else if escape_quotes && b == 34u8 {
+            "&quot;"
+        } else {
+            ""
+        }
+        if !ent.is_empty() {
+            if run_start < i {
+                out.push_str(s[run_start..i])
+            }
+            out.push_str(ent)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < len {
+        out.push_str(s[run_start..len])
+    }
+}

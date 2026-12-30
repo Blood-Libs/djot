@@ -1,0 +1,1563 @@
+/// Djot block-level tree parser (headings, sections, paragraphs, thematic breaks,
+/// blockquotes, fenced code/raw/div blocks, bullet/ordered/task/description lists,
+/// pipe tables with alignment and captions, link & footnote definitions, block attributes).
+namespace djot
+
+@derive(Copy, Eq, Show)
+priv enum BlockAtom {
+    Blankline,
+    Attributes,
+    ThematicBreak,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockLeaf {
+    Paragraph,
+    Heading { level: u16, has_section: bool, pos: u64 },
+    DescriptionTerm,
+    TableCell { alignment: Alignment },
+    Caption,
+    LinkDefinition { label_start: u64, label_end: u64 },
+    CodeBlock { lang_start: u64, lang_end: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockListItemKind {
+    Task { checked: bool },
+    Description,
+    List,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ListNumber {
+    priv numbering: OrderedListNumbering,
+    priv value: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockListType {
+    Unordered { bullet_byte: u8 },
+    Ordered { num: ListNumber, style: OrderedListStyle },
+    Task { bullet_byte: u8 },
+    Description,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockContainer {
+    Document,
+    Blockquote,
+    Div { class_start: u64, class_end: u64 },
+    List { ty: BlockListType, tight: bool },
+    ListItem { kind: BlockListItemKind },
+    Footnote { label_start: u64, label_end: u64 },
+    Table,
+    TableRow { head: bool },
+    Section { pos: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockNodeKind {
+    Container { cont: BlockContainer },
+    Leaf { leaf: BlockLeaf },
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockEventKind {
+    Enter { node: BlockNodeKind },
+    Inline,
+    Exit { node: BlockNodeKind },
+    Atom { atom: BlockAtom },
+    Stale,
+}
+
+@derive(Eq, Show)
+priv struct BlockEvent {
+    priv kind: BlockEventKind,
+    priv span: Span,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FenceKind {
+    Div,
+    CodeBlock { ch: u8 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum MeteredKind {
+    Atom { atom: BlockAtom },
+    Paragraph,
+    Heading { level: u64 },
+    Fenced {
+        indent: u64,
+        fence_length: u64,
+        kind: FenceKind,
+        spec_start: u64,
+        spec_end: u64,
+        has_closing_fence: bool,
+        has_nested_raw: bool,
+        nested_raw_ch: u8,
+        nested_raw_len: u64,
+    },
+    Definition {
+        indent: u64,
+        footnote: bool,
+        label_start: u64,
+        label_end: u64,
+        last_blankline: bool,
+    },
+    Blockquote,
+    ListItem {
+        indent: u64,
+        ty: BlockListType,
+        last_blankline: bool,
+    },
+    Table {
+        caption: bool,
+        blankline: bool,
+    },
+}
+
+@derive(Eq, Show)
+priv struct IdentifiedBlock {
+    priv kind: MeteredKind,
+    priv span: Span, // relative to line start
+}
+
+@derive(Eq, Show)
+priv struct MeteredBlock {
+    priv kind: MeteredKind,
+    priv span: Span, // relative to first line start
+    priv line_count: u64,
+}
+
+@derive(Eq, Show)
+priv struct OpenList {
+    priv ty_start: BlockListType,
+    priv ty_prev: BlockListType,
+    priv depth: u64,
+    priv event_idx: u64,
+}
+
+priv struct BlockTreeParser {
+    priv prev_blankline: bool,
+    priv prev_loose: bool,
+    priv attr_start: Option<u64>,
+    priv open_lists: Vec<OpenList>,
+    priv open_sections: Vec<u64>,
+    priv alignments: Vec<Alignment>,
+    priv open: Vec<u64>,
+    priv events: Vec<BlockEvent>,
+    priv max_depth: u64,
+    priv allow_underscore_hr: bool,
+}
+
+/// Parses `src` into a flat stream of block-level [[BlockEvent]]s.
+priv fn parse_blocks(src: str, opts: ParseOptions) -> Vec<BlockEvent> {
+    let eff_depth: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    let tp: BlockTreeParser = BlockTreeParser {
+        prev_blankline: false,
+        prev_loose: false,
+        attr_start: .None,
+        open_lists: [],
+        open_sections: [],
+        alignments: [],
+        open: [],
+        events: [],
+        max_depth: eff_depth,
+        allow_underscore_hr: opts.allow_underscore_thematic_break,
+    }
+    tp.run(src)
+}
+
+priv fn BlockTreeParser.run(mut tp: BlockTreeParser, src: str) -> Vec<BlockEvent> {
+    let _ = tp.enter(.Container { cont: .Document }, Span.new(0u64, 0u64))
+
+    let lines: Vec<Span> = split_line_spans(src)
+    let line_pos: u64 = 0u64
+    let total_lines: u64 = lines.len()
+    while line_pos < total_lines {
+        let consumed: u64 = tp.parse_block(src, mut lines, line_pos, total_lines, true, 0u64)
+        if consumed == 0u64 {
+            break
+        }
+        line_pos += consumed
+    }
+
+    let end_pos: u64 = src.len()
+    while !tp.open_lists.is_empty() {
+        if pop_opt(mut tp.open_lists) is .Some(ol) {
+            tp.close_list(ol, end_pos)
+        }
+    }
+
+    let sec_count: u64 = tp.open_sections.len()
+    tp.open_sections.clear()
+    for _ in 0u64..sec_count {
+        let _ = tp.exit(Span.new(end_pos, end_pos))
+    }
+
+    let _ = tp.exit(Span.new(end_pos, end_pos)) // Document
+    std.mem.take(mut tp.events)
+}
+
+priv fn BlockTreeParser.push_inline(mut tp: BlockTreeParser, sp: Span) {
+    tp.events.push(BlockEvent { kind: .Inline, span: sp })
+}
+
+priv fn BlockTreeParser.enter(mut tp: BlockTreeParser, node: BlockNodeKind, sp: Span) -> u64 {
+    let idx: u64 = tp.events.len()
+    tp.open.push(idx)
+    tp.events.push(BlockEvent { kind: .Enter { node }, span: sp })
+    idx
+}
+
+priv fn BlockTreeParser.exit(mut tp: BlockTreeParser, sp: Span) -> u64 {
+    let idx: u64 = tp.events.len()
+    if pop_opt(mut tp.open) is .Some(enter_idx) {
+        if tp.events[enter_idx].kind is .Enter { node } {
+            tp.events.push(BlockEvent { kind: .Exit { node }, span: sp })
+        }
+    }
+    idx
+}
+
+priv fn BlockTreeParser.parse_block(
+    mut tp: BlockTreeParser,
+    src: str,
+    mut lines: Vec<Span>,
+    start_idx: u64,
+    end_idx: u64,
+    top_level: bool,
+    depth: u64,
+) -> u64 {
+    if start_idx >= end_idx {
+        return 0u64
+    }
+    let metered: MeteredBlock = meter_block(src, lines, start_idx, end_idx, tp.allow_underscore_hr)
+    let kind: MeteredKind = metered.kind
+    let line_count: u64 = metered.line_count
+    let first_line: Span = lines[start_idx]
+
+    // Enforce `max_depth` on container blocks by demoting overly deep containers to Paragraph.
+    let is_nested_container: bool = match kind {
+        .Blockquote | .ListItem { .. } | .Definition { footnote: true, .. } => true,
+        .Fenced { kind: .Div, .. } => true,
+        _ => false,
+    }
+    if depth >= tp.max_depth && is_nested_container {
+        let p_kind: MeteredKind = .Paragraph
+        let p_count: u64 = 1u64
+        while start_idx + p_count < end_idx {
+            let l_sp: Span = lines[start_idx + p_count]
+            if trim_start_ws_index(src, l_sp.start, l_sp.end) >= l_sp.end {
+                break
+            }
+            p_count += 1u64
+        }
+        let end_line: Span = lines[start_idx + p_count - 1u64]
+        let sp_start: Span = Span.new(first_line.start, first_line.start)
+        let sp_end: Span = Span.new(end_line.end, end_line.end)
+        tp.close_list_if_needed(p_kind, sp_start.start)
+        tp.update_list_tightness(p_kind)
+        tp.parse_leaf(src, .Paragraph, p_kind, sp_start, sp_end, mut lines, start_idx, start_idx + p_count)
+        tp.attr_start = .None
+        return p_count
+    }
+
+    let span_start: Span = Span.new(
+        metered.span.start + first_line.start,
+        metered.span.end + first_line.start,
+    )
+
+    // Ignore trailing blank lines after tables without captions.
+    let eff_count: u64 = match kind {
+        .Table { caption: false, blankline: true } => {
+            let c: u64 = line_count
+            while c > 1u64 {
+                let l_sp: Span = lines[start_idx + c - 1u64]
+                if trim_start_ws_index(src, l_sp.start, l_sp.end) >= l_sp.end {
+                    c -= 1u64
+                } else {
+                    break
+                }
+            }
+            c
+        },
+        _ => line_count,
+    }
+
+    let block_end_idx: u64 = start_idx + eff_count
+    let last_line: Span = lines[block_end_idx - 1u64]
+    let span_end: Span = match kind {
+        .Fenced { has_closing_fence: true, .. } => last_line,
+        _ => Span.new(last_line.end, last_line.end),
+    }
+
+    let outer_len: u64 = span_start.end - first_line.start
+    lines[start_idx].start += outer_len
+
+    match kind {
+        .Blockquote => {
+            if lines[start_idx].start < lines[start_idx].end {
+                let b: u8 = src.byte(lines[start_idx].start)
+                if b == 9u8 || b == 32u8 {
+                    lines[start_idx].start += 1u64
+                }
+            }
+        },
+        .Heading { level } => {
+            let i: u64 = start_idx + 1u64
+            while i < block_end_idx {
+                let l_sp: Span = lines[i]
+                let ws_end: u64 = trim_start_ws_index(src, l_sp.start, l_sp.end)
+                let h_pos: u64 = ws_end
+                while h_pos < l_sp.end && src.byte(h_pos) == 35u8 {
+                    h_pos += 1u64
+                }
+                let hash_count: u64 = h_pos - ws_end
+                let post_ws_end: u64 = trim_start_ws_index(src, h_pos, l_sp.end)
+                let post_ws: u64 = post_ws_end - h_pos
+                if post_ws > 0u64 && hash_count == level {
+                    lines[i].start = post_ws_end
+                }
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+
+    // Slice off opening/closing fence lines for fenced code blocks and divs.
+    let inner_start: u64 = start_idx
+    let inner_end: u64 = block_end_idx
+    if kind is .Fenced { has_closing_fence, .. } {
+        inner_start = start_idx + 1u64
+        if has_closing_fence && inner_end > inner_start {
+            inner_end -= 1u64
+        }
+    }
+
+    tp.close_list_if_needed(kind, span_start.start)
+    tp.update_list_tightness(kind)
+
+    match kind {
+        .Atom { atom } => {
+            tp.events.push(BlockEvent { kind: .Atom { atom }, span: span_start })
+        },
+        .Paragraph => {
+            tp.parse_leaf(src, .Paragraph, kind, span_start, span_end, mut lines, inner_start, inner_end)
+        },
+        .Heading { level } => {
+            let clamped_level: u16 = if level > 65535u64 { 65535u16 } else { level.to_u16() }
+            let leaf: BlockLeaf = .Heading {
+                level: clamped_level,
+                has_section: top_level,
+                pos: span_start.start,
+            }
+            tp.parse_leaf(src, leaf, kind, span_start, span_end, mut lines, inner_start, inner_end)
+        },
+        .Fenced { kind: .CodeBlock { .. }, spec_start, spec_end, .. } => {
+            let leaf: BlockLeaf = .CodeBlock { lang_start: spec_start, lang_end: spec_end }
+            tp.parse_leaf(src, leaf, kind, span_start, span_end, mut lines, inner_start, inner_end)
+        },
+        .Fenced { kind: .Div, spec_start, spec_end, .. } => {
+            let cont: BlockContainer = .Div { class_start: spec_start, class_end: spec_end }
+            tp.parse_container(src, cont, kind, span_start, span_end, outer_len, mut lines, inner_start, inner_end, depth + 1u64)
+        },
+        .Definition { footnote: false, label_start, label_end, .. } => {
+            let leaf: BlockLeaf = .LinkDefinition { label_start, label_end }
+            tp.parse_leaf(src, leaf, kind, span_start, span_end, mut lines, inner_start, inner_end)
+        },
+        .Definition { footnote: true, label_start, label_end, .. } => {
+            let cont: BlockContainer = .Footnote { label_start, label_end }
+            tp.parse_container(src, cont, kind, span_start, span_end, outer_len, mut lines, inner_start, inner_end, depth + 1u64)
+        },
+        .Blockquote => {
+            tp.parse_container(src, .Blockquote, kind, span_start, span_end, outer_len, mut lines, inner_start, inner_end, depth + 1u64)
+        },
+        .ListItem { ty, .. } => {
+            let item_kind: BlockListItemKind = match ty {
+                .Task { .. } => {
+                    let chk: bool = span_start.start + 3u64 < src.len()
+                        && src.byte(span_start.start + 3u64) != 32u8
+                    .Task { checked: chk }
+                },
+                .Description => .Description,
+                _ => .List,
+            }
+            tp.parse_container(src, .ListItem { kind: item_kind }, kind, span_start, span_end, outer_len, mut lines, inner_start, inner_end, depth + 1u64)
+        },
+        .Table { .. } => {
+            tp.parse_table(src, span_start, span_end, mut lines, inner_start, inner_end)
+        },
+    }
+
+    if kind is .Atom { atom: .Attributes } {
+        if tp.attr_start is .None {
+            tp.attr_start = .Some(tp.events.len() - 1u64)
+        }
+    } else {
+        tp.attr_start = .None
+    }
+
+    eff_count
+}
+
+priv fn BlockTreeParser.close_list_if_needed(mut tp: BlockTreeParser, kind: MeteredKind, pos: u64) {
+    if tp.open_lists.is_empty() {
+        return
+    }
+    let last_idx: u64 = tp.open_lists.len() - 1u64
+    let ol: OpenList = tp.open_lists[last_idx].clone()
+    if tp.open.len() == ol.depth {
+        let continues: bool = match kind {
+            .ListItem { ty: ty_new, .. } => {
+                match list_type_continues(ol.ty_prev, ty_new) {
+                    .Some(pair) => {
+                        let ty_prev_res: BlockListType = pair.0
+                        let ty_new_res: BlockListType = pair.1
+                        if ol.ty_start == ol.ty_prev {
+                            tp.open_lists[last_idx].ty_start = ty_prev_res
+                        }
+                        tp.open_lists[last_idx].ty_prev = ty_new_res
+                        true
+                    },
+                    .None => false,
+                }
+            },
+            _ => false,
+        }
+        if !continues {
+            if pop_opt(mut tp.open_lists) is .Some(popped) {
+                tp.close_list(popped, pos)
+            }
+        }
+    }
+}
+
+priv fn BlockTreeParser.update_list_tightness(mut tp: BlockTreeParser, kind: MeteredKind) {
+    if kind is .Atom { atom: .Blankline } {
+        tp.prev_blankline = true
+    } else {
+        tp.prev_loose = false
+        if tp.prev_blankline && !tp.open_lists.is_empty() {
+            let last_idx: u64 = tp.open_lists.len() - 1u64
+            let ol: OpenList = tp.open_lists[last_idx].clone()
+            let is_item: bool = kind is .ListItem { .. }
+            if ol.depth >= tp.open.len() || !is_item {
+                if tp.events[ol.event_idx].kind is .Enter { node: .Container { cont: .List { ty, tight } } } {
+                    if tight {
+                        tp.prev_loose = true
+                        tp.events[ol.event_idx].kind = .Enter {
+                            node: .Container { cont: .List { ty, tight: false } },
+                        }
+                    }
+                }
+            }
+        }
+        tp.prev_blankline = false
+    }
+}
+
+priv fn BlockTreeParser.close_list(mut tp: BlockTreeParser, ol: OpenList, pos: u64) {
+    if tp.events[ol.event_idx].kind is .Enter { node: .Container { cont: .List { tight, .. } } } {
+        let final_tight: bool = if tp.prev_loose { true } else { tight }
+        tp.events[ol.event_idx].kind = .Enter {
+            node: .Container { cont: .List { ty: ol.ty_start, tight: final_tight } },
+        }
+    }
+    let _ = tp.exit(Span.new(pos, pos))
+}
+
+priv fn BlockTreeParser.parse_leaf(
+    mut tp: BlockTreeParser,
+    src: str,
+    leaf: BlockLeaf,
+    k: MeteredKind,
+    span_start: Span,
+    span_end: Span,
+    mut lines: Vec<Span>,
+    start_idx: u64,
+    end_idx: u64,
+) {
+    let cur_start: u64 = start_idx
+    match k {
+        .Fenced { indent, spec_start, spec_end, .. } => {
+            let i: u64 = cur_start
+            while i < end_idx {
+                let sp: Span = lines[i]
+                let ws: u64 = 0u64
+                while sp.start + ws < sp.end {
+                    let b: u8 = src.byte(sp.start + ws)
+                    if b != 10u8 && is_ascii_ws(b) {
+                        ws += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let strip: u64 = if indent < ws { indent } else { ws }
+                lines[i].start += strip
+                i += 1u64
+            }
+            // Trim ending whitespace of raw blocks (`=html`, etc.).
+            if spec_start < spec_end && src.byte(spec_start) == 61u8 && cur_start < end_idx {
+                let last_i: u64 = end_idx - 1u64
+                let sp: Span = lines[last_i]
+                lines[last_i].end = trim_end_ws_index(src, sp.start, sp.end)
+            }
+        },
+        _ => {
+            let i: u64 = cur_start
+            while i < end_idx {
+                let sp: Span = lines[i]
+                lines[i].start = trim_start_ws_index(src, sp.start, sp.end)
+                i += 1u64
+            }
+            if cur_start < end_idx && lines[cur_start].is_empty() {
+                cur_start += 1u64
+            }
+            if leaf is .LinkDefinition { .. } {
+                let j: u64 = cur_start
+                while j < end_idx {
+                    let sp: Span = lines[j]
+                    lines[j].end = trim_end_ws_index(src, sp.start, sp.end)
+                    j += 1u64
+                }
+            }
+            if cur_start < end_idx {
+                let last_i: u64 = end_idx - 1u64
+                let sp: Span = lines[last_i]
+                lines[last_i].end = trim_end_ws_index(src, sp.start, sp.end)
+            }
+        },
+    }
+
+    // Open and close sections for top-level headings.
+    let eff_leaf: BlockLeaf = leaf
+    if k is .Heading { level } {
+        if leaf is .Heading { level: h_lvl, has_section: true, pos } {
+            let first_close: u64 = 0u64
+            let s_idx: u64 = tp.open_sections.len()
+            while s_idx > 0u64 {
+                s_idx -= 1u64
+                if tp.open_sections[s_idx] < level {
+                    first_close = s_idx + 1u64
+                    break
+                }
+            }
+            // Enforce `max_depth` on section stack too.
+            if first_close >= tp.max_depth {
+                first_close = tp.max_depth - 1u64
+            }
+            let to_close: u64 = if tp.open_sections.len() > first_close {
+                tp.open_sections.len() - first_close
+            } else {
+                0u64
+            }
+            for c_i in 0u64..to_close {
+                if pop_opt(mut tp.open) is .Some(enter_idx) {
+                    if tp.events[enter_idx].kind is .Enter { node } {
+                        let end_pos: u64 = match tp.attr_start {
+                            .Some(a_idx) => tp.events[a_idx].span.start,
+                            .None => span_start.start,
+                        }
+                        let exit_ev: BlockEvent = BlockEvent {
+                            kind: .Exit { node },
+                            span: Span.new(end_pos, end_pos),
+                        }
+                        match tp.attr_start {
+                            .Some(a_idx) => vec_insert_block_event(mut tp.events, a_idx + c_i, exit_ev),
+                            .None => tp.events.push(exit_ev),
+                        }
+                    }
+                }
+            }
+            tp.open_sections.truncate(first_close)
+            tp.open_sections.push(level)
+            let _ = tp.enter(
+                .Container { cont: .Section { pos } },
+                Span.new(span_start.start, span_start.start),
+            )
+            eff_leaf = .Heading { level: h_lvl, has_section: true, pos }
+        }
+    }
+
+    let _ = tp.enter(.Leaf { leaf: eff_leaf }, span_start)
+    let j: u64 = cur_start
+    while j < end_idx {
+        let sp: Span = lines[j]
+        if !sp.is_empty() {
+            tp.push_inline(sp)
+        }
+        j += 1u64
+    }
+    let _ = tp.exit(span_end)
+}
+
+priv fn vec_insert_block_event(mut v: Vec<BlockEvent>, idx: u64, item: BlockEvent) {
+    v.push(item.clone())
+    let i: u64 = v.len() - 1u64
+    while i > idx {
+        v[i] = v[i - 1u64].clone()
+        i -= 1u64
+    }
+    v[idx] = item.clone()
+}
+
+priv fn BlockTreeParser.parse_container(
+    mut tp: BlockTreeParser,
+    src: str,
+    c: BlockContainer,
+    k: MeteredKind,
+    span_start_in: Span,
+    span_end: Span,
+    outer_len: u64,
+    mut lines: Vec<Span>,
+    start_idx: u64,
+    end_idx: u64,
+    depth: u64,
+) {
+    let span_start: Span = span_start_in
+
+    // Strip continuation indentation / blockquote prefix on lines `start_idx + 1 .. end_idx`.
+    let i: u64 = start_idx + 1u64
+    while i < end_idx {
+        let sp: Span = lines[i]
+        let t_start: u64 = trim_start_ws_index(src, sp.start, sp.end)
+        let t_end: u64 = trim_end_ws_index(src, t_start, sp.end)
+        let ws: u64 = t_start - sp.start
+        let skip: u64 = match k {
+            .Blockquote => {
+                if t_end == t_start + 1u64 && src.byte(t_start) == 62u8 {
+                    ws + 1u64
+                } else if t_start < t_end && src.byte(t_start) == 62u8
+                    && t_start + 1u64 < t_end && is_ascii_ws(src.byte(t_start + 1u64))
+                {
+                    ws + 2u64
+                } else {
+                    0u64
+                }
+            },
+            .ListItem { .. } | .Definition { .. } => if ws < outer_len { ws } else { outer_len },
+            .Fenced { indent, .. } => if ws < indent { ws } else { indent },
+            _ => 0u64,
+        }
+        let line_no_nl: u64 = 0u64
+        while sp.start + line_no_nl < sp.end && src.byte(sp.start + line_no_nl) != 10u8 {
+            line_no_nl += 1u64
+        }
+        let clamped_skip: u64 = if skip < line_no_nl { skip } else { line_no_nl }
+        lines[i].start += clamped_skip
+        i += 1u64
+    }
+
+    // Open a new List container if needed.
+    if k is .ListItem { ty, .. } {
+        let need_new_list: bool = if tp.open_lists.is_empty() {
+            true
+        } else {
+            let last_ol_depth: u64 = tp.open_lists[tp.open_lists.len() - 1u64].depth
+            last_ol_depth < tp.open.len()
+        }
+        if need_new_list {
+            let ev_idx: u64 = tp.enter(
+                .Container { cont: .List { ty, tight: true } },
+                Span.new(span_start.start, span_start.start),
+            )
+            tp.open_lists.push(OpenList {
+                ty_start: ty,
+                ty_prev: ty,
+                depth: tp.open.len(),
+                event_idx: ev_idx,
+            })
+        }
+    }
+
+    // Description list item emits a placeholder DescriptionTerm before DescriptionDetails.
+    let has_dt: bool = false
+    let dt_empty_term: u64 = 0u64
+    let dt_enter_detail: u64 = 0u64
+    let dt_open_detail: u64 = 0u64
+    if c is .ListItem { kind: .Description } {
+        dt_empty_term = tp.enter(.Leaf { leaf: .DescriptionTerm }, span_start)
+        let trim_e: u64 = trim_end_ws_index(src, span_start.start, span_start.end)
+        let _ = tp.exit(Span.new(trim_e, trim_e))
+        if start_idx < end_idx {
+            let l0_start: u64 = lines[start_idx].start
+            span_start = Span.new(l0_start, l0_start)
+        }
+        dt_enter_detail = tp.events.len()
+        dt_open_detail = tp.open.len()
+        has_dt = true
+    }
+
+    let _ = tp.enter(.Container { cont: c }, span_start)
+    let cur: u64 = start_idx
+    while cur < end_idx {
+        let consumed: u64 = tp.parse_block(src, mut lines, cur, end_idx, false, depth)
+        if consumed == 0u64 {
+            break
+        }
+        cur += consumed
+    }
+
+    // Promote first paragraph inside a description item into its DescriptionTerm.
+    if has_dt {
+        let enter_term: u64 = dt_enter_detail + 1u64
+        if enter_term < tp.events.len() {
+            if tp.events[enter_term].kind is .Enter { node: .Leaf { leaf: .Paragraph } } {
+                tp.events[enter_term].kind = .Stale
+                let exit_term_opt: Option<u64> = .None
+                let scan: u64 = enter_term + 1u64
+                while scan < tp.events.len() {
+                    if tp.events[scan].kind is .Exit { node: .Leaf { leaf: .Paragraph } } {
+                        exit_term_opt = .Some(scan)
+                        break
+                    }
+                    scan += 1u64
+                }
+                if exit_term_opt is .Some(exit_term) {
+                    tp.events[exit_term].kind = .Exit { node: .Leaf { leaf: .DescriptionTerm } }
+                    tp.events[dt_empty_term + 1u64].kind = .Stale
+
+                    let first_detail: u64 = tp.events.len()
+                    let d_scan: u64 = exit_term + 1u64
+                    while d_scan < tp.events.len() {
+                        if !(tp.events[d_scan].kind is .Atom { atom: .Blankline }) {
+                            first_detail = d_scan
+                            break
+                        }
+                        d_scan += 1u64
+                    }
+                    let detail_pos: u64 = if first_detail < tp.events.len() {
+                        tp.events[first_detail].span.start
+                    } else {
+                        tp.events[tp.events.len() - 1u64].span.end
+                    }
+
+                    let shift_i: u64 = 0u64
+                    let j_pos: u64 = enter_term
+                    while j_pos < first_detail {
+                        tp.events[dt_enter_detail + shift_i] = tp.events[j_pos].clone()
+                        shift_i += 1u64
+                        j_pos += 1u64
+                    }
+                    tp.events[first_detail - 1u64] = BlockEvent {
+                        kind: .Enter { node: .Container { cont: c } },
+                        span: Span.new(detail_pos, detail_pos),
+                    }
+                    tp.open[dt_open_detail] = first_detail - 1u64
+                }
+            }
+        }
+    }
+
+    // Close any open list whose direct children ended with this container.
+    if !tp.open_lists.is_empty() {
+        let last_ol_depth: u64 = tp.open_lists[tp.open_lists.len() - 1u64].depth
+        if tp.open.len() == last_ol_depth {
+            tp.prev_blankline = false
+            tp.prev_loose = false
+            if pop_opt(mut tp.open_lists) is .Some(popped) {
+                tp.close_list(popped, span_end.start)
+            }
+        }
+    }
+
+    let _ = tp.exit(span_end)
+}
+
+priv fn BlockTreeParser.parse_table(
+    mut tp: BlockTreeParser,
+    src: str,
+    span_start: Span,
+    span_end: Span,
+    mut lines: Vec<Span>,
+    start_idx: u64,
+    end_idx: u64,
+) {
+    tp.alignments.clear()
+    let _ = tp.enter(.Container { cont: .Table }, span_start)
+
+    // Detect optional trailing caption (`^ ...`) and emit it first (HTML5 order).
+    let caption_idx: u64 = end_idx
+    let scan_c: u64 = start_idx
+    while scan_c < end_idx {
+        let sp: Span = lines[scan_c]
+        let t_s: u64 = trim_start_ws_index(src, sp.start, sp.end)
+        if t_s < sp.end && src.byte(t_s) == 94u8 { // '^'
+            caption_idx = scan_c
+            break
+        }
+        scan_c += 1u64
+    }
+
+    if caption_idx < end_idx {
+        let _ = tp.enter(.Leaf { leaf: .Caption }, span_start)
+        let cap_first: Span = lines[caption_idx]
+        let ts: u64 = trim_start_ws_index(src, cap_first.start, cap_first.end)
+        let cap_after: u64 = if ts + 2u64 <= cap_first.end { ts + 2u64 } else { cap_first.end }
+        lines[caption_idx] = Span.new(cap_after, cap_first.end)
+
+        let last_cap: Span = lines[end_idx - 1u64]
+        lines[end_idx - 1u64] = Span.new(last_cap.start, trim_end_ws_index(src, last_cap.start, last_cap.end))
+
+        let ci: u64 = caption_idx
+        while ci < end_idx {
+            tp.push_inline(lines[ci])
+            ci += 1u64
+        }
+        let _ = tp.exit(span_end)
+    }
+
+    let has_last_row: bool = false
+    let last_row_enter: u64 = 0u64
+    let last_row_exit: u64 = 0u64
+
+    let r_idx: u64 = start_idx
+    while r_idx < caption_idx {
+        let raw_row: Span = lines[r_idx]
+        let rs: u64 = trim_start_ws_index(src, raw_row.start, raw_row.end)
+        let re: u64 = trim_end_ws_index(src, rs, raw_row.end)
+        if rs >= re {
+            break
+        }
+
+        let row_enter: u64 = tp.enter(
+            .Container { cont: .TableRow { head: false } },
+            Span.new(rs, rs + 1u64),
+        )
+        let rem_start: u64 = rs + 1u64
+        let lex: InlineLexer = inline_lexer_new(rem_start, re)
+        let pos: u64 = rem_start
+        let cell_start: u64 = pos
+        let separator_row: bool = true
+        let has_verbatim: bool = false
+        let verbatim_len: u64 = 0u64
+        let col_idx: u64 = 0u64
+
+        while true {
+            let .Some(tok) = inline_lexer_next(mut lex, src) else {
+                break
+            }
+            if has_verbatim {
+                if tok.kind is .Seq { seq: .Backtick } && tok.len == verbatim_len {
+                    lex.verbatim = false
+                    has_verbatim = false
+                }
+            } else {
+                match tok.kind {
+                    .Sym { sym: .Pipe } => {
+                        let cs: u64 = trim_start_ws_index(src, cell_start, pos)
+                        let ce: u64 = trim_end_ws_index(src, cs, pos)
+                        if !is_separator_cell(src, cs, ce) {
+                            separator_row = false
+                        }
+                        let align: Alignment = if col_idx < tp.alignments.len() {
+                            tp.alignments[col_idx]
+                        } else {
+                            .Unspecified
+                        }
+                        let _ = tp.enter(
+                            .Leaf { leaf: .TableCell { alignment: align } },
+                            Span.new(cell_start, cell_start),
+                        )
+                        tp.push_inline(Span.new(cs, ce))
+                        let _ = tp.exit(Span.new(pos, pos + 1u64))
+                        cell_start = pos + tok.len
+                        col_idx += 1u64
+                    },
+                    .Seq { seq: .Backtick } => {
+                        lex.verbatim = true
+                        has_verbatim = true
+                        verbatim_len = tok.len
+                    },
+                    _ => {},
+                }
+            }
+            pos += tok.len
+        }
+
+        if separator_row && !has_verbatim && col_idx > 0u64 {
+            tp.alignments.clear()
+            let ei: u64 = row_enter + 1u64
+            while ei < tp.events.len() {
+                if tp.events[ei].kind is .Inline {
+                    let sp: Span = tp.events[ei].span
+                    let left_colon: bool = sp.start < sp.end && src.byte(sp.start) == 58u8
+                    let right_colon: bool = sp.start < sp.end && src.byte(sp.end - 1u64) == 58u8
+                    let al: Alignment = match (left_colon, right_colon) {
+                        (false, false) => .Unspecified,
+                        (false, true) => .Right,
+                        (true, false) => .Left,
+                        (true, true) => .Center,
+                    }
+                    tp.alignments.push(al)
+                }
+                ei += 1u64
+            }
+            let _ = pop_opt(mut tp.open)
+            tp.events.truncate(row_enter)
+
+            if has_last_row {
+                let col_c: u64 = 0u64
+                let h_i: u64 = last_row_enter + 1u64
+                while h_i < last_row_exit {
+                    match tp.events[h_i].kind {
+                        .Enter { node: .Leaf { leaf: .TableCell { .. } } } => {
+                            let new_al: Alignment = if col_c < tp.alignments.len() {
+                                tp.alignments[col_c]
+                            } else {
+                                .Unspecified
+                            }
+                            tp.events[h_i].kind = .Enter {
+                                node: .Leaf { leaf: .TableCell { alignment: new_al } },
+                            }
+                        },
+                        .Exit { node: .Leaf { leaf: .TableCell { .. } } } => {
+                            let new_al: Alignment = if col_c < tp.alignments.len() {
+                                tp.alignments[col_c]
+                            } else {
+                                .Unspecified
+                            }
+                            tp.events[h_i].kind = .Exit {
+                                node: .Leaf { leaf: .TableCell { alignment: new_al } },
+                            }
+                            col_c += 1u64
+                        },
+                        _ => {},
+                    }
+                    h_i += 1u64
+                }
+                tp.events[last_row_enter].kind = .Enter {
+                    node: .Container { cont: .TableRow { head: true } },
+                }
+                tp.events[last_row_exit].kind = .Exit {
+                    node: .Container { cont: .TableRow { head: true } },
+                }
+            }
+        } else {
+            let row_exit: u64 = tp.exit(Span.new(pos, pos))
+            has_last_row = true
+            last_row_enter = row_enter
+            last_row_exit = row_exit
+        }
+
+        r_idx += 1u64
+    }
+
+    let _ = tp.exit(span_end)
+}
+
+priv fn is_separator_cell(src: str, start: u64, end: u64) -> bool {
+    let len: u64 = if end >= start { end - start } else { 0u64 }
+    if len == 0u64 {
+        return false
+    }
+    if len == 1u64 {
+        return src.byte(start) == 45u8 // '-'
+    }
+    if len == 2u64 {
+        let b0: u8 = src.byte(start)
+        let b1: u8 = src.byte(start + 1u64)
+        return (b0 == 58u8 && b1 == 45u8)
+            || (b0 == 45u8 && b1 == 45u8)
+            || (b0 == 45u8 && b1 == 58u8)
+    }
+    let first: u8 = src.byte(start)
+    let last: u8 = src.byte(end - 1u64)
+    if (first != 45u8 && first != 58u8) || (last != 45u8 && last != 58u8) {
+        return false
+    }
+    let i: u64 = start + 1u64
+    while i < end - 1u64 {
+        if src.byte(i) != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// List continuation & Roman/Alpha disambiguation
+// ---------------------------------------------------------------------------
+
+priv fn list_number_ambiguity(num: ListNumber) -> Option<ListNumber> {
+    if !(num.numbering is .RomanLower | .RomanUpper) {
+        return .None
+    }
+    let alpha_val: Option<u64> = match num.value {
+        1u64 => .Some(9u64),    // i -> 9
+        5u64 => .Some(22u64),   // v -> 22
+        10u64 => .Some(24u64),  // x -> 24
+        50u64 => .Some(12u64),  // l -> 12
+        100u64 => .Some(3u64),  // c -> 3
+        500u64 => .Some(4u64),  // d -> 4
+        1000u64 => .Some(13u64), // m -> 13
+        _ => .None,
+    }
+    match alpha_val {
+        .Some(v) => {
+            let new_num: OrderedListNumbering = if num.numbering is .RomanLower {
+                .AlphaLower
+            } else {
+                .AlphaUpper
+            }
+            .Some(ListNumber { numbering: new_num, value: v })
+        },
+        .None => .None,
+    }
+}
+
+priv fn list_type_continues(prev: BlockListType, other: BlockListType) -> Option<(BlockListType, BlockListType)> {
+    if prev == other {
+        return .Some((prev, other))
+    }
+    match (prev, other) {
+        (.Ordered { num: n0, style: s0 }, .Ordered { num: n1, style: s1 }) => {
+            if s0 != s1 {
+                return .None
+            }
+            if n0.numbering == n1.numbering {
+                return .Some((prev, other))
+            }
+            if list_number_ambiguity(n0) is .Some(na0) {
+                if na0.numbering == n1.numbering && na0.value + 1u64 == n1.value {
+                    return .Some((.Ordered { num: na0, style: s0 }, other))
+                }
+            }
+            if list_number_ambiguity(n1) is .Some(na1) {
+                if n0.numbering == na1.numbering && n0.value + 1u64 == na1.value {
+                    return .Some((prev, .Ordered { num: na1, style: s1 }))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block identification & line metering
+// ---------------------------------------------------------------------------
+
+priv fn meter_block(
+    src: str,
+    lines: Vec<Span>,
+    start_idx: u64,
+    end_idx: u64,
+    allow_underscore_hr: bool,
+) -> MeteredBlock {
+    let first_sp: Span = lines[start_idx]
+    let id: IdentifiedBlock = identify_block(src, first_sp.start, first_sp.end, allow_underscore_hr)
+    let kind: MeteredKind = id.kind
+    let count: u64 = 1u64
+    while start_idx + count < end_idx {
+        let next_sp: Span = lines[start_idx + count]
+        let cont: (bool, MeteredKind) = block_continues(kind, src, next_sp.start, next_sp.end, allow_underscore_hr)
+        if !cont.0 {
+            break
+        }
+        kind = cont.1
+        count += 1u64
+    }
+    MeteredBlock { kind, span: id.span, line_count: count }
+}
+
+priv fn identify_block(src: str, line_start: u64, line_end: u64, allow_underscore_hr: bool) -> IdentifiedBlock {
+    let ws_pos: u64 = line_start
+    while ws_pos < line_end {
+        let b: u8 = src.byte(ws_pos)
+        if b != 10u8 && is_ascii_ws(b) {
+            ws_pos += 1u64
+        } else {
+            break
+        }
+    }
+    let indent: u64 = ws_pos - line_start
+    let trimmed_end: u64 = trim_end_ws_index(src, ws_pos, line_end)
+    let l: u64 = line_end - ws_pos
+    let lt: u64 = trimmed_end - ws_pos
+
+    if ws_pos >= line_end {
+        return IdentifiedBlock {
+            kind: .Atom { atom: .Blankline },
+            span: Span.new(indent, indent),
+        }
+    }
+
+    let first: u8 = src.byte(ws_pos)
+
+    if first == 10u8 { // '\n'
+        return IdentifiedBlock {
+            kind: .Atom { atom: .Blankline },
+            span: Span.new(indent, indent + 1u64),
+        }
+    }
+
+    if first == 35u8 { // '#'
+        let h_end: u64 = ws_pos
+        while h_end < line_end && src.byte(h_end) == 35u8 {
+            h_end += 1u64
+        }
+        let level: u64 = h_end - ws_pos
+        if h_end >= line_end || is_ascii_ws(src.byte(h_end)) {
+            return IdentifiedBlock {
+                kind: .Heading { level },
+                span: Span.new(indent, indent + level),
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    if first == 62u8 { // '>'
+        if ws_pos + 1u64 >= line_end || is_ascii_ws(src.byte(ws_pos + 1u64)) {
+            return IdentifiedBlock {
+                kind: .Blockquote,
+                span: Span.new(indent, indent + 1u64),
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    if first == 123u8 { // '{'
+        if is_valid_block_attr_line(src, ws_pos, line_end) {
+            return IdentifiedBlock {
+                kind: .Atom { atom: .Attributes },
+                span: Span.new(indent, indent + l),
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    if first == 124u8 { // '|'
+        if lt >= 2u64 && src.byte(trimmed_end - 1u64) == 124u8 {
+            let escaped_pipe: bool = lt >= 2u64 && src.byte(trimmed_end - 2u64) == 92u8
+            if !escaped_pipe {
+                return IdentifiedBlock {
+                    kind: .Table { caption: false, blankline: false },
+                    span: Span.new(indent, indent),
+                }
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    if first == 91u8 { // '['
+        let close_pos: Option<u64> = .None
+        let scan: u64 = ws_pos + 1u64
+        while scan < line_end {
+            if src.byte(scan) == 93u8 { // ']'
+                close_pos = .Some(scan)
+                break
+            }
+            scan += 1u64
+        }
+        if close_pos is .Some(rb) {
+            if rb + 1u64 < line_end && src.byte(rb + 1u64) == 58u8 { // ':'
+                let lbl_s: u64 = ws_pos + 1u64
+                let footnote: bool = lbl_s < rb && src.byte(lbl_s) == 94u8 // '^'
+                let final_lbl_s: u64 = if footnote { lbl_s + 1u64 } else { lbl_s }
+                let label_raw_len: u64 = rb - (ws_pos + 1u64)
+                return IdentifiedBlock {
+                    kind: .Definition {
+                        indent,
+                        footnote,
+                        label_start: final_lbl_s,
+                        label_end: rb,
+                        last_blankline: false,
+                    },
+                    span: Span.new(0u64, indent + 3u64 + label_raw_len),
+                }
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    // Thematic breaks: `---`, `***`, mixed `-*-`, and optionally `___`.
+    if (first == 45u8 || first == 42u8) && is_dash_star_thematic_break(src, ws_pos, line_end) {
+        return IdentifiedBlock {
+            kind: .Atom { atom: .ThematicBreak },
+            span: Span.new(indent, indent + lt),
+        }
+    }
+    if allow_underscore_hr && first == 95u8 && is_underscore_thematic_break(src, ws_pos, line_end) {
+        return IdentifiedBlock {
+            kind: .Atom { atom: .ThematicBreak },
+            span: Span.new(indent, indent + lt),
+        }
+    }
+
+    // Bullet and task lists (`-`, `*`, `+`).
+    if first == 45u8 || first == 42u8 || first == 43u8 {
+        if ws_pos + 1u64 >= line_end || src.byte(ws_pos + 1u64) == 32u8 {
+            let is_task: bool = ws_pos + 4u64 < line_end
+                && src.byte(ws_pos + 1u64) == 32u8
+                && src.byte(ws_pos + 2u64) == 91u8 // '['
+                && (src.byte(ws_pos + 3u64) == 120u8 || src.byte(ws_pos + 3u64) == 88u8 || src.byte(ws_pos + 3u64) == 32u8)
+                && src.byte(ws_pos + 4u64) == 93u8 // ']'
+                && (ws_pos + 5u64 >= line_end || is_ascii_ws(src.byte(ws_pos + 5u64)))
+            if is_task {
+                return IdentifiedBlock {
+                    kind: .ListItem { indent, ty: .Task { bullet_byte: first }, last_blankline: false },
+                    span: Span.new(indent, indent + 5u64),
+                }
+            } else {
+                return IdentifiedBlock {
+                    kind: .ListItem { indent, ty: .Unordered { bullet_byte: first }, last_blankline: false },
+                    span: Span.new(indent, indent + 1u64),
+                }
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    // Description list item (`: term`).
+    if first == 58u8 { // ':'
+        if ws_pos + 1u64 >= line_end || is_ascii_ws(src.byte(ws_pos + 1u64)) {
+            return IdentifiedBlock {
+                kind: .ListItem { indent, ty: .Description, last_blankline: false },
+                span: Span.new(indent, indent + 1u64),
+            }
+        }
+        // Could still be a fenced div `:::` if >= 3 colons!
+    }
+
+    // Fenced code blocks (`` ``` ``, `~~~`) and fenced divs (`:::`).
+    if first == 96u8 || first == 58u8 || first == 126u8 {
+        let f_end: u64 = ws_pos
+        while f_end < trimmed_end && src.byte(f_end) == first {
+            f_end += 1u64
+        }
+        let fence_len: u64 = f_end - ws_pos
+        if fence_len >= 3u64 {
+            let spec_start: u64 = trim_start_ws_index(src, f_end, trimmed_end)
+            let spec_end: u64 = trimmed_end
+            let valid_spec: bool = if first == 58u8 {
+                let ok: bool = true
+                let si: u64 = spec_start
+                while si < spec_end {
+                    if !is_attr_name_byte(src.byte(si)) {
+                        ok = false
+                        break
+                    }
+                    si += 1u64
+                }
+                ok
+            } else {
+                let ok: bool = true
+                let si: u64 = spec_start
+                while si < spec_end {
+                    let sb: u8 = src.byte(si)
+                    if is_ascii_ws(sb) || sb == 96u8 {
+                        ok = false
+                        break
+                    }
+                    si += 1u64
+                }
+                ok
+            }
+            if valid_spec {
+                let f_kind: FenceKind = if first == 58u8 { .Div } else { .CodeBlock { ch: first } }
+                return IdentifiedBlock {
+                    kind: .Fenced {
+                        indent,
+                        fence_length: fence_len,
+                        kind: f_kind,
+                        spec_start,
+                        spec_end,
+                        has_closing_fence: false,
+                        has_nested_raw: false,
+                        nested_raw_ch: 0u8,
+                        nested_raw_len: 0u64,
+                    },
+                    span: Span.new(indent, indent + l),
+                }
+            }
+        }
+        return IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+    }
+
+    // Ordered list item (`1.`, `1)`, `(1)`, `a.`, `A)`, `iv.`, etc.).
+    if maybe_ordered_list_item(src, ws_pos, line_end) is .Some(ord) {
+        return IdentifiedBlock {
+            kind: .ListItem {
+                indent,
+                ty: .Ordered { num: ord.0, style: ord.1 },
+                last_blankline: false,
+            },
+            span: Span.new(indent, indent + ord.2),
+        }
+    }
+
+    IdentifiedBlock { kind: .Paragraph, span: Span.new(indent, indent) }
+}
+
+priv fn is_dash_star_thematic_break(src: str, start: u64, end: u64) -> bool {
+    let n: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src.byte(i)
+        if b == 45u8 || b == 42u8 {
+            n += 1u64
+        } else if !is_ascii_ws(b) {
+            return false
+        }
+        i += 1u64
+    }
+    n >= 3u64
+}
+
+priv fn is_underscore_thematic_break(src: str, start: u64, end: u64) -> bool {
+    let n: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src.byte(i)
+        if b == 95u8 {
+            n += 1u64
+        } else if !is_ascii_ws(b) {
+            return false
+        }
+        i += 1u64
+    }
+    n >= 3u64
+}
+
+priv fn is_roman_lower_byte(b: u8) -> bool {
+    b == 105u8 || b == 118u8 || b == 120u8 || b == 108u8 || b == 99u8 || b == 100u8 || b == 109u8
+}
+
+priv fn is_roman_upper_byte(b: u8) -> bool {
+    b == 73u8 || b == 86u8 || b == 88u8 || b == 76u8 || b == 67u8 || b == 68u8 || b == 77u8
+}
+
+priv fn maybe_ordered_list_item(
+    src: str,
+    start: u64,
+    end: u64,
+) -> Option<(ListNumber, OrderedListStyle, u64)> {
+    if start >= end {
+        return .None
+    }
+    let pos: u64 = start
+    let start_paren: bool = src.byte(pos) == 40u8 // '('
+    if start_paren {
+        pos += 1u64
+        if pos >= end {
+            return .None
+        }
+    }
+
+    let first: u8 = src.byte(pos)
+    let numbering: OrderedListNumbering = if first >= 48u8 && first <= 57u8 {
+        .Decimal
+    } else if is_roman_lower_byte(first) {
+        .RomanLower
+    } else if is_roman_upper_byte(first) {
+        .RomanUpper
+    } else if first >= 97u8 && first <= 122u8 {
+        .AlphaLower
+    } else if first >= 65u8 && first <= 90u8 {
+        .AlphaUpper
+    } else {
+        return .None
+    }
+
+    let max_len: u64 = match numbering {
+        .AlphaLower | .AlphaUpper => 1u64,
+        .Decimal => 19u64,
+        .RomanLower | .RomanUpper => 13u64,
+    }
+
+    let num_start: u64 = pos
+    let len_num: u64 = 1u64
+    pos += 1u64
+    while pos < end && len_num < max_len {
+        let b: u8 = src.byte(pos)
+        let matches_num: bool = match numbering {
+            .Decimal => b >= 48u8 && b <= 57u8,
+            .AlphaLower => b >= 97u8 && b <= 122u8,
+            .AlphaUpper => b >= 65u8 && b <= 90u8,
+            .RomanLower => is_roman_lower_byte(b),
+            .RomanUpper => is_roman_upper_byte(b),
+        }
+        if !matches_num {
+            break
+        }
+        len_num += 1u64
+        pos += 1u64
+    }
+    let num_end: u64 = num_start + len_num
+
+    if pos >= end {
+        return .None
+    }
+    let post_num: u8 = src.byte(pos)
+    let style: OrderedListStyle = if start_paren {
+        if post_num == 41u8 { .ParenParen } else { return .None }
+    } else if post_num == 41u8 {
+        .Paren
+    } else if post_num == 46u8 {
+        .Period
+    } else {
+        return .None
+    }
+    pos += 1u64
+
+    if pos < end && !is_ascii_ws(src.byte(pos)) {
+        return .None
+    }
+
+    let total_len: u64 = pos - start
+    let val: u64 = parse_ordered_number(numbering, src, num_start, num_end)
+    .Some((ListNumber { numbering, value: val }, style, total_len))
+}
+
+priv fn block_continues(
+    kind: MeteredKind,
+    src: str,
+    line_start: u64,
+    line_end: u64,
+    allow_underscore_hr: bool,
+) -> (bool, MeteredKind) {
+    match kind {
+        .Atom { .. } => (false, kind),
+        .Fenced { has_closing_fence: true, .. } => (false, kind),
+        .Blockquote => {
+            let nxt: MeteredKind = identify_block(src, line_start, line_end, allow_underscore_hr).kind
+            let ok: bool = nxt is .Blockquote | .Paragraph
+            (ok, kind)
+        },
+        .Heading { level } => {
+            let nxt: MeteredKind = identify_block(src, line_start, line_end, allow_underscore_hr).kind
+            let ok: bool = match nxt {
+                .Paragraph => true,
+                .Heading { level: l } => l == level,
+                _ => false,
+            }
+            (ok, kind)
+        },
+        .Paragraph | .Table { caption: true, .. } => {
+            let t_s: u64 = trim_start_ws_index(src, line_start, line_end)
+            (t_s < line_end, kind)
+        },
+        .ListItem { indent, ty, last_blankline } => {
+            let t_s: u64 = trim_start_ws_index(src, line_start, line_end)
+            let ws: u64 = t_s - line_start
+            let nxt: MeteredKind = identify_block(src, line_start, line_end, allow_underscore_hr).kind
+            let para: bool = !last_blankline && nxt is .Paragraph
+            let is_blank: bool = nxt is .Atom { atom: .Blankline }
+            let cont: bool = is_blank || ws > indent || para
+            let updated: MeteredKind = if cont {
+                .ListItem { indent, ty, last_blankline: is_blank }
+            } else {
+                kind
+            }
+            (cont, updated)
+        },
+        .Definition { indent, footnote: true, label_start, label_end, last_blankline } => {
+            let t_s: u64 = trim_start_ws_index(src, line_start, line_end)
+            let ws: u64 = t_s - line_start
+            let nxt: MeteredKind = identify_block(src, line_start, line_end, allow_underscore_hr).kind
+            let para: bool = !last_blankline && nxt is .Paragraph
+            let is_blank: bool = nxt is .Atom { atom: .Blankline }
+            let cont: bool = is_blank || ws > indent || para
+            let updated: MeteredKind = if cont {
+                .Definition { indent, footnote: true, label_start, label_end, last_blankline: is_blank }
+            } else {
+                kind
+            }
+            (cont, updated)
+        },
+        .Definition { footnote: false, .. } => {
+            let t_s: u64 = trim_start_ws_index(src, line_start, line_end)
+            let is_blank: bool = t_s >= line_end
+            let starts_space: bool = line_start < line_end && src.byte(line_start) == 32u8
+            (starts_space && !is_blank, kind)
+        },
+        .Fenced {
+            indent,
+            fence_length,
+            kind: f_kind,
+            spec_start,
+            spec_end,
+            has_closing_fence,
+            has_nested_raw,
+            nested_raw_ch,
+            nested_raw_len,
+        } => {
+            let nxt: MeteredKind = identify_block(src, line_start, line_end, allow_underscore_hr).kind
+            let new_closing: bool = has_closing_fence
+            let new_nested: bool = has_nested_raw
+            let new_nch: u8 = nested_raw_ch
+            let new_nlen: u64 = nested_raw_len
+
+            if nxt is .Fenced { kind: k_nxt, fence_length: l_nxt, spec_start: ss_nxt, spec_end: se_nxt, .. } {
+                let spec_empty: bool = ss_nxt >= se_nxt
+                if has_nested_raw {
+                    if k_nxt == (FenceKind.CodeBlock { ch: nested_raw_ch }) && l_nxt >= nested_raw_len && spec_empty {
+                        new_nested = false
+                    }
+                } else if k_nxt == f_kind {
+                    if l_nxt >= fence_length && spec_empty {
+                        new_closing = true
+                    }
+                } else if f_kind is .Div {
+                    if k_nxt is .CodeBlock { ch } {
+                        new_nested = true
+                        new_nch = ch
+                        new_nlen = l_nxt
+                    }
+                }
+            }
+            let updated: MeteredKind = .Fenced {
+                indent,
+                fence_length,
+                kind: f_kind,
+                spec_start,
+                spec_end,
+                has_closing_fence: new_closing,
+                has_nested_raw: new_nested,
+                nested_raw_ch: new_nch,
+                nested_raw_len: new_nlen,
+            }
+            (true, updated)
+        },
+        .Table { caption, blankline } => {
+            let t_s: u64 = trim_start_ws_index(src, line_start, line_end)
+            let t_e: u64 = trim_end_ws_index(src, t_s, line_end)
+            if t_s >= t_e {
+                (true, .Table { caption, blankline: true })
+            } else if t_s + 2u64 <= t_e && src.byte(t_s) == 94u8 && src.byte(t_s + 1u64) == 32u8 {
+                (true, .Table { caption: true, blankline })
+            } else {
+                let ok: bool = !blankline
+                    && t_e - t_s >= 2u64
+                    && src.byte(t_s) == 124u8
+                    && src.byte(t_e - 1u64) == 124u8
+                    && src.byte(t_e - 2u64) != 92u8
+                (ok, kind)
+            }
+        },
+    }
+}
+
+/// Splits `src` into line spans including their trailing `\n` (just like `jotdown::block::lines`).
+priv fn split_line_spans(src: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let len: u64 = src.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let start: u64 = pos
+        while pos < len && src.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        if pos < len && src.byte(pos) == 10u8 {
+            pos += 1u64
+        }
+        if start < pos {
+            out.push(Span.new(start, pos))
+        }
+    }
+    out
+}

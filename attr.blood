@@ -1,0 +1,685 @@
+/// Djot attribute block parser (`{#id .class key=val key="quoted" % comment %}`).
+namespace djot
+
+/// Error returned when parsing a Djot attribute block fails.
+@derive(Copy, Eq, Show)
+pub struct AttrError {
+    /// Byte offset in the input where parsing became invalid.
+    pub pos: u64,
+}
+
+/// Kind of a single entry inside an [[Attributes]] list.
+@derive(Eq, Show)
+pub enum AttributeKind {
+    /// A `.class` shorthand entry.
+    Class,
+    /// A `#id` shorthand entry.
+    Id,
+    /// An explicit `key=value` entry (including `id=...` or `class=...`).
+    Pair { key: str },
+    /// A `% comment %` entry (preserved in AST/raw entries, ignored on render).
+    Comment,
+}
+
+/// Returns the effective attribute key name for `k`, or `.None` for comments.
+pub fn AttributeKind.key_name(k: AttributeKind) -> Option<view str> {
+    match k {
+        .Class => .Some("class"),
+        .Id => .Some("id"),
+        .Pair { key } => .Some(key),
+        .Comment => .None,
+    }
+}
+
+/// One raw attribute entry as parsed from Djot source (preserving raw backslash escapes).
+@derive(Eq, Show)
+pub struct AttributeEntry {
+    pub kind: AttributeKind,
+    /// Raw attribute value (backslash-escapes preserved for exact inspection).
+    pub raw: str,
+}
+
+/// Returns the unescaped display value of an [[AttributeEntry]].
+pub fn AttributeEntry.value(e: AttributeEntry) -> str {
+    unescape_attr_value(e.raw)
+}
+
+/// A resolved unique `(key, value)` pair ready for rendering.
+@derive(Eq, Show)
+pub struct AttributePair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Ordered collection of Djot attributes with duplicates and comments preserved.
+@derive(Eq, Show, std.Default)
+pub struct Attributes {
+    pub entries: Vec<AttributeEntry>,
+}
+
+/// Creates an empty attribute collection.
+pub fn Attributes.new() -> Attributes {
+    Attributes { entries: [] }
+}
+
+/// Returns `true` if no entries (not even comments) are present.
+pub fn Attributes.is_empty(a: Attributes) -> bool {
+    a.entries.is_empty()
+}
+
+/// Returns the number of raw entries (including duplicates and comments).
+pub fn Attributes.len(a: Attributes) -> u64 {
+    a.entries.len()
+}
+
+/// Appends a single entry to `a`.
+pub fn Attributes.push(mut a: Attributes, kind: AttributeKind, raw: str) {
+    a.entries.push(AttributeEntry { kind: kind.clone(), raw: raw.clone() })
+}
+
+/// Appends all entries from `other` onto `a`.
+pub fn Attributes.extend_from(mut a: Attributes, other: Attributes) {
+    for e in other.entries {
+        a.entries.push(e.clone())
+    }
+}
+
+/// Returns `true` if any non-comment entry matches `key` (`"id"`, `"class"`, or a named key).
+pub fn Attributes.contains_key(a: Attributes, key: str) -> bool {
+    for e in a.entries {
+        if e.kind.key_name() is .Some(k) {
+            if k == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the effective unescaped value for `key`.
+///
+/// - For `"class"`, concatenates all class values separated by single ASCII spaces.
+/// - For `"id"` and all other keys, returns the last assigned value.
+/// - Returns `.None` if `key` is absent (or if only empty class entries exist).
+pub fn Attributes.get_value(a: Attributes, key: str) -> Option<str> {
+    if key == "class" {
+        let raw_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+        for e in a.entries {
+            if e.kind.key_name() is .Some(k) {
+                if k == "class" && !e.raw.is_empty() {
+                    if !raw_acc.is_empty() {
+                        raw_acc.push_byte(32u8)
+                    }
+                    raw_acc.push_str(e.raw)
+                }
+            }
+        }
+        if raw_acc.is_empty() {
+            return .None
+        }
+        let combined: str = bytes_to_str(move raw_acc)
+        return .Some(unescape_attr_value(combined))
+    }
+
+    let i: u64 = a.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a.entries[i].kind.key_name() is .Some(k) {
+            if k == key {
+                return .Some(unescape_attr_value(a.entries[i].raw))
+            }
+        }
+    }
+    .None
+}
+
+/// Returns resolved unique `(key, value)` pairs in order of first key occurrence
+/// (matching `jotdown::Attributes::unique_pairs`). Comments are omitted.
+pub fn Attributes.unique_pairs(a: Attributes) -> Vec<AttributePair> {
+    let out: Vec<AttributePair> = []
+    let n: u64 = a.entries.len()
+    for i in 0u64..n {
+        let .Some(k_view) = a.entries[i].kind.key_name() else {
+            continue
+        }
+        let key: str = k_view.to_owned()
+        let seen: bool = for prev in 0u64..i {
+            if a.entries[prev].kind.key_name() is .Some(pk) {
+                if pk == key {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+
+        if key == "class" {
+            let raw_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+            for j in i..n {
+                if a.entries[j].kind.key_name() is .Some(jk) {
+                    if jk == "class" && !a.entries[j].raw.is_empty() {
+                        if !raw_acc.is_empty() {
+                            raw_acc.push_byte(32u8)
+                        }
+                        raw_acc.push_str(a.entries[j].raw)
+                    }
+                }
+            }
+            let combined: str = bytes_to_str(move raw_acc)
+            out.push(AttributePair { key, value: unescape_attr_value(combined) })
+        } else {
+            let last_idx: u64 = i
+            for j in (i + 1u64)..n {
+                if a.entries[j].kind.key_name() is .Some(jk) {
+                    if jk == key {
+                        last_idx = j
+                    }
+                }
+            }
+            let val: str = unescape_attr_value(a.entries[last_idx].raw)
+            out.push(AttributePair { key, value: val })
+        }
+    }
+    out
+}
+
+/// Returns resolved unique `(key, value)` pairs in deterministic canonical order:
+/// `id` first (if present), then `class` (if present), then all remaining keys
+/// in order of first occurrence. Comments are omitted.
+pub fn Attributes.canonical_pairs(a: Attributes) -> Vec<AttributePair> {
+    let raw_pairs: Vec<AttributePair> = a.unique_pairs()
+    let out: Vec<AttributePair> = []
+    for p in raw_pairs {
+        if p.key == "id" {
+            out.push(p.clone())
+        }
+    }
+    for p in raw_pairs {
+        if p.key == "class" {
+            out.push(p.clone())
+        }
+    }
+    for p in raw_pairs {
+        if p.key != "id" && p.key != "class" {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Parses one or more consecutive Djot attribute blocks (`{...}` or `{...}{...}`).
+pub fn parse_attributes(src: str) -> Attributes fails { AttrError } {
+    let trimmed_end: u64 = trim_end_ws_index(src, 0u64, src.len())
+    let p: AttrParser = attr_parser_new(Attributes.new())
+    let consumed: u64 = attr_parser_parse_span(mut p, src, 0u64, trimmed_end)?
+    if consumed == trimmed_end && attr_parser_is_done(p) {
+        attr_parser_finish(move p)
+    } else {
+        fail AttrError { pos: consumed }
+    }
+}
+
+/// Parses and appends attributes from `src[start..end]` onto `attrs`.
+priv fn append_parsed_attributes(mut attrs: Attributes, src: str, start: u64, end: u64) fails { AttrError } {
+    let trimmed_end: u64 = trim_end_ws_index(src, start, end)
+    let taken: Attributes = std.mem.take(mut attrs)
+    let p: AttrParser = attr_parser_new(move taken)
+    let consumed: u64 = attr_parser_parse_span(mut p, src, start, trimmed_end)?
+    if consumed == trimmed_end - start && attr_parser_is_done(p) {
+        attrs = attr_parser_finish(move p)
+    } else {
+        fail AttrError { pos: start + consumed }
+    }
+}
+
+/// Checks whether `src[start..end]` begins with a valid Djot `{...}` attribute block.
+/// Returns the number of bytes consumed by the first block, or `0` if invalid/incomplete.
+pub fn valid_attr_prefix(src: str, start: u64, end: u64) -> u64 {
+    let st: AttrState = .Start
+    let n: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let c: u8 = src.byte(i)
+        n += 1u64
+        i += 1u64
+        st = attr_state_step(st, c)
+        match st {
+            .Done => return n,
+            .Invalid => return 0u64,
+            _ => {},
+        }
+    }
+    0u64
+}
+
+/// Checks whether `src[start..end]` (trimmed of trailing ASCII whitespace) consists
+/// solely of one or more valid consecutive Djot attribute blocks `{...}` / `{...}{...}`.
+priv fn is_valid_block_attr_line(src: str, start: u64, end: u64) -> bool {
+    let trimmed_end: u64 = trim_end_ws_index(src, start, end)
+    if start >= trimmed_end {
+        return false
+    }
+    let pos: u64 = start
+    while pos < trimmed_end {
+        let n: u64 = valid_attr_prefix(src, pos, trimmed_end)
+        if n == 0u64 {
+            return false
+        }
+        pos += n
+    }
+    pos == trimmed_end
+}
+
+/// Streaming validator for potentially multi-line Djot attribute blocks.
+@derive(Copy)
+priv struct AttrValidator {
+    priv state: AttrState,
+}
+
+priv fn attr_validator_new() -> AttrValidator {
+    AttrValidator { state: .Start }
+}
+
+priv fn attr_validator_restart(mut v: AttrValidator) {
+    v.state = .Start
+}
+
+/// Feeds `src[start..end]` into `v`.
+/// Returns `.Some(len)` when finished (`len == 0` means invalid), or `.None` if more input is needed.
+priv fn attr_validator_feed(mut v: AttrValidator, src: str, start: u64, end: u64) -> Option<u64> {
+    let i: u64 = start
+    while i < end {
+        let c: u8 = src.byte(i)
+        i += 1u64
+        v.state = attr_state_step(v.state, c)
+        match v.state {
+            .Done => return .Some(i - start),
+            .Invalid => return .Some(0u64),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Incremental Djot attribute block parser (supports multi-line chunks and consecutive `{...}{...}`).
+priv struct AttrParser {
+    priv attrs: Attributes,
+    priv state: AttrState,
+}
+
+priv fn attr_parser_new(move attrs: Attributes) -> AttrParser {
+    AttrParser { attrs, state: .Start }
+}
+
+priv fn attr_parser_is_done(p: AttrParser) -> bool {
+    p.state is .Done
+}
+
+priv fn attr_parser_finish(move p: AttrParser) -> Attributes {
+    let AttrParser { attrs, .. } = move p
+    attrs
+}
+
+priv fn attr_parser_parse_span(mut p: AttrParser, src: str, start: u64, end: u64) -> u64 fails { AttrError } {
+    let pos_prev: u64 = start
+    let pos: u64 = start
+    while pos < end {
+        let c: u8 = src.byte(pos)
+        let state_next: AttrState = attr_state_step(p.state, c)
+        if state_next is .Invalid {
+            fail AttrError { pos: pos - start }
+        }
+        let st: AttrState = p.state
+        p.state = state_next
+
+        let escape_transition: bool = match (st, p.state) {
+            (.ValueEscape, .ValueQuoted) => true,
+            (.ValueQuoted, .ValueEscape) => true,
+            (.ValueContinuedEscape, .ValueContinued) => true,
+            (.ValueContinued, .ValueContinuedEscape) => true,
+            _ => false,
+        }
+
+        if st != p.state && !escape_transition {
+            let content_start: u64 = pos_prev
+            let content_end: u64 = pos
+            pos_prev = pos
+            match st {
+                .Class => {
+                    let v: str = src[content_start..content_end].clone()
+                    p.attrs.entries.push(AttributeEntry { kind: .Class, raw: v })
+                },
+                .Identifier => {
+                    let v: str = src[content_start..content_end].clone()
+                    p.attrs.entries.push(AttributeEntry { kind: .Id, raw: v })
+                },
+                .Key => {
+                    let k: str = src[content_start..content_end].clone()
+                    p.attrs.entries.push(AttributeEntry { kind: .Pair { key: k }, raw: "" })
+                },
+                .Value => {
+                    let seg: view str = src[content_start..content_end]
+                    attr_extend_last_value(mut p.attrs, seg, true)
+                },
+                .ValueQuoted | .ValueEscape => {
+                    let skip: u64 = if content_start < content_end && src.byte(content_start) == 34u8 { 1u64 } else { 0u64 }
+                    let seg: view str = src[(content_start + skip)..content_end]
+                    attr_extend_last_value(mut p.attrs, seg, true)
+                },
+                .ValueContinued | .ValueContinuedEscape => {
+                    let seg: view str = src[content_start..content_end]
+                    attr_extend_last_value(mut p.attrs, seg, true)
+                },
+                .Comment => {
+                    let seg: view str = src[content_start..content_end]
+                    attr_extend_last_value(mut p.attrs, seg, false)
+                },
+                .CommentNewline => {
+                    attr_extend_last_value(mut p.attrs, "\n", false)
+                },
+                .CommentFirst => {
+                    p.attrs.entries.push(AttributeEntry { kind: .Comment, raw: "" })
+                },
+                _ => {},
+            }
+        }
+
+        if p.state is .Done {
+            if pos + 1u64 < end && src.byte(pos + 1u64) == 123u8 {
+                p.state = .Start
+            } else {
+                return (pos + 1u64) - start
+            }
+        }
+        pos += 1u64
+    }
+    end - start
+}
+
+priv fn attr_extend_last_value(mut attrs: Attributes, seg: view str, space_sep: bool) {
+    if seg.is_empty() {
+        return
+    }
+    let len: u64 = attrs.entries.len()
+    if len == 0u64 {
+        return
+    }
+    let idx: u64 = len - 1u64
+    if attrs.entries[idx].raw.is_empty() {
+        attrs.entries[idx].raw = seg.to_owned()
+    } else {
+        if space_sep {
+            attrs.entries[idx].raw.push(" ")
+        }
+        attrs.entries[idx].raw.push(seg)
+    }
+}
+
+/// Processes backslash escapes of ASCII punctuation inside a raw Djot attribute value.
+pub fn unescape_attr_value(raw: str) -> str {
+    let len: u64 = raw.len()
+    let has_bs: bool = for i in 0u64..len {
+        if raw.byte(i) == 92u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_bs {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = raw.byte(i)
+        if b == 92u8 && i + 1u64 < len {
+            let next: u8 = raw.byte(i + 1u64)
+            if next == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+            } else if is_ascii_punct(next) {
+                out.push_byte(next)
+                i += 2u64
+            } else {
+                out.push_byte(92u8)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    bytes_to_str(move out)
+}
+
+@derive(Copy, Eq, Show)
+priv enum AttrState {
+    Start,
+    Whitespace,
+    CommentFirst,
+    Comment,
+    CommentNewline,
+    ClassFirst,
+    Class,
+    IdentifierFirst,
+    Identifier,
+    Key,
+    ValueFirst,
+    Value,
+    ValueQuoted,
+    ValueEscape,
+    ValueNewline,
+    ValueContinued,
+    ValueContinuedEscape,
+    Done,
+    Invalid,
+}
+
+priv fn attr_state_step(st: AttrState, c: u8) -> AttrState {
+    match st {
+        .Start => {
+            if c == 123u8 { .Whitespace } else { .Invalid }
+        },
+        .Whitespace => {
+            if c == 125u8 {
+                .Done
+            } else if c == 46u8 {
+                .ClassFirst
+            } else if c == 35u8 {
+                .IdentifierFirst
+            } else if c == 37u8 {
+                .CommentFirst
+            } else if is_attr_name_byte(c) {
+                .Key
+            } else if is_ascii_ws(c) {
+                .Whitespace
+            } else {
+                .Invalid
+            }
+        },
+        .CommentFirst | .Comment | .CommentNewline => {
+            if c == 37u8 {
+                .Whitespace
+            } else if c == 125u8 {
+                .Done
+            } else if c == 10u8 {
+                .CommentNewline
+            } else {
+                .Comment
+            }
+        },
+        .ClassFirst => {
+            if is_attr_name_byte(c) { .Class } else { .Invalid }
+        },
+        .IdentifierFirst => {
+            if is_attr_name_byte(c) { .Identifier } else { .Invalid }
+        },
+        .Class => {
+            if is_attr_name_byte(c) {
+                .Class
+            } else if is_ascii_ws(c) {
+                .Whitespace
+            } else if c == 125u8 {
+                .Done
+            } else {
+                .Invalid
+            }
+        },
+        .Identifier => {
+            if is_attr_name_byte(c) {
+                .Identifier
+            } else if is_ascii_ws(c) {
+                .Whitespace
+            } else if c == 125u8 {
+                .Done
+            } else {
+                .Invalid
+            }
+        },
+        .Value => {
+            if is_attr_name_byte(c) {
+                .Value
+            } else if is_ascii_ws(c) {
+                .Whitespace
+            } else if c == 125u8 {
+                .Done
+            } else {
+                .Invalid
+            }
+        },
+        .Key => {
+            if is_attr_name_byte(c) {
+                .Key
+            } else if c == 61u8 {
+                .ValueFirst
+            } else {
+                .Invalid
+            }
+        },
+        .ValueFirst => {
+            if is_attr_name_byte(c) {
+                .Value
+            } else if c == 34u8 {
+                .ValueQuoted
+            } else {
+                .Invalid
+            }
+        },
+        .ValueQuoted => {
+            if c == 34u8 {
+                .Whitespace
+            } else if c == 10u8 {
+                .ValueNewline
+            } else if c == 92u8 {
+                .ValueEscape
+            } else {
+                .ValueQuoted
+            }
+        },
+        .ValueEscape => {
+            if c == 10u8 { .ValueNewline } else { .ValueQuoted }
+        },
+        .ValueNewline => {
+            if c == 34u8 {
+                .Whitespace
+            } else if c == 10u8 {
+                .ValueNewline
+            } else if c == 92u8 {
+                .ValueContinuedEscape
+            } else {
+                .ValueContinued
+            }
+        },
+        .ValueContinued => {
+            if c == 34u8 {
+                .Whitespace
+            } else if c == 10u8 {
+                .ValueNewline
+            } else if c == 92u8 {
+                .ValueContinuedEscape
+            } else {
+                .ValueContinued
+            }
+        },
+        .ValueContinuedEscape => {
+            if c == 10u8 { .ValueNewline } else { .ValueContinued }
+        },
+        .Done | .Invalid => .Invalid,
+    }
+}
+
+/// Returns `true` if `c` is a valid Djot attribute name byte (`[A-Za-z0-9:_-]`).
+pub fn is_attr_name_byte(c: u8) -> bool {
+    is_ascii_alnum(c) || c == 58u8 || c == 95u8 || c == 45u8
+}
+
+/// Returns `true` if `c` is ASCII alphanumeric (`[A-Za-z0-9]`).
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+/// Returns `true` if `c` is ASCII whitespace (` `, `\t`, `\n`, `\x0c`, `\r`).
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8
+}
+
+/// Returns `true` if `c` is ASCII punctuation (`!`-`/`, `:`-`@`, `[`-`` ` ``, `{`-`~`).
+priv fn is_ascii_punct(c: u8) -> bool {
+    (c >= 33u8 && c <= 47u8)
+        || (c >= 58u8 && c <= 64u8)
+        || (c >= 91u8 && c <= 96u8)
+        || (c >= 123u8 && c <= 126u8)
+}
+
+/// Trims leading ASCII whitespace from `src[start..end]` and returns the new start index.
+priv fn trim_start_ws_index(src: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end && is_ascii_ws(src.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Trims trailing ASCII whitespace from `src[start..end]` and returns the new end index.
+priv fn trim_end_ws_index(src: str, start: u64, end: u64) -> u64 {
+    let i: u64 = end
+    while i > start && is_ascii_ws(src.byte(i - 1u64)) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Converts a `std.bytes.Bytes` buffer into an owned UTF-8 `str` without ever trapping.
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
+    if b.is_empty() {
+        return ""
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Pure deterministic `std.SecureMap` constructor (HashDoS-safe, `caps: []`).
+priv fn new_secure_map<V>() -> std.SecureMap<str, V> {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x64u8, 0x6au8, 0x6fu8, 0x74u8,
+        0x2du8, 0x62u8, 0x6cu8, 0x6fu8,
+        0x6fu8, 0x64u8, 0x2du8, 0x30u8,
+        0x31u8, 0x30u8, 0x79u8, 0x9bu8,
+    ])
+    std.SecureMap.with_key(key)
+}
+
+/// Pops the last element of `v`, returning `.None` if empty.
+priv fn pop_opt<T>(mut v: Vec<T>) -> Option<T> {
+    try {
+        .Some(v.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}

@@ -1,0 +1,134 @@
+/// Property-based and trap-free fuzzing tests driven by `std.Tape`.
+namespace djot
+
+/// Draws a random Djot-rich ASCII string mixing markup tokens, punctuation, and whitespace.
+priv fn draw_djot_input(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "abcXYZ012 \t\n\r#*_~^+-=|:`[](){}<>\"'\\!%.$@,;/"
+    let len: u64 = t.uint_span(0u64, max_len)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push_byte(alphabet[idx])
+    }
+    bytes_to_str(move buf)
+}
+
+/// Draws arbitrary raw bytes (including invalid UTF-8 sequences) and converts via lossy UTF-8.
+priv fn draw_arbitrary_bytes_str(mut t: std.Tape, max_len: u64) -> str {
+    let len: u64 = t.uint_span(0u64, max_len)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+        raw.push(b)
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+test "property: render_html and to_json are deterministic on arbitrary Djot inputs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: str = draw_djot_input(mut t, 96u64)
+
+    let doc1: Document = parse(src)
+    let doc2: Document = parse(src)
+    let h1: str = document_to_html(doc1)
+    let h2: str = document_to_html(doc2)
+    assert h1 == h2
+
+    let j1: str = to_json(doc1)
+    let j2: str = to_json(doc2)
+    assert j1 == j2
+
+    // Output JSON must always be syntactically valid RFC 8259 JSON.
+    let j1_bytes: Vec<u8> = std.bytes.of_str(j1)
+    let cur: std.json.Cursor = std.json.Cursor.new(j1_bytes.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+}
+
+test "property: HTML escaping prevents raw <script> injection when raw =html is disabled" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefix: str = draw_djot_input(mut t, 32u64)
+    let suffix: str = draw_djot_input(mut t, 32u64)
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str(prefix)
+    payload.push_str("<script>alert(1)</script>")
+    payload.push_str(suffix)
+    let src: str = bytes_to_str(move payload)
+
+    let html_safe: str = render_html_with_options(src, ParseOptions.default(), HtmlOptions.safe())
+    assert !html_safe.contains("<script>")
+    assert !html_safe.contains("</script>")
+}
+
+test "property: default render_html escapes <script> when no raw =html marker exists" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefix: str = draw_djot_input(mut t, 24u64)
+    let suffix: str = draw_djot_input(mut t, 24u64)
+    // Remove `=html` if randomly generated so this tests non-raw input escaping.
+    let clean_pre: str = prefix.replace("=html", "=txt")
+    let clean_suf: str = suffix.replace("=html", "=txt")
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str(clean_pre)
+    payload.push_str("<script>xss()</script>")
+    payload.push_str(clean_suf)
+    let src: str = bytes_to_str(move payload)
+
+    let html: str = render_html(src)
+    assert !html.contains("<script>")
+}
+
+test "fuzz: arbitrary raw byte streams never trap in parse, render_html, or to_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: str = draw_arbitrary_bytes_str(mut t, 96u64)
+
+    let doc: Document = parse(src)
+    let _h_default: str = document_to_html(doc)
+    let _h_compat: str = document_to_html_with_options(doc, HtmlOptions.jotdown_compat())
+    let _h_min: str = document_to_html_with_options(doc, HtmlOptions.minified())
+    let _h_safe: str = document_to_html_with_options(doc, HtmlOptions.safe())
+    let j: str = to_json(doc)
+    let j_bytes: Vec<u8> = std.bytes.of_str(j)
+    let cur: std.json.Cursor = std.json.Cursor.new(j_bytes.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+}
+
+test "fuzz: arbitrary Djot markup stress (tables, lists, attrs, footnotes, links) never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tokens: [str; 16] = [
+        "# ",
+        "> ",
+        "::: a\n",
+        ":::\n",
+        "```=html\n",
+        "```\n",
+        "| a | b |\n|---|:-:|\n",
+        "- [x] ",
+        ": term\n  ",
+        "[^f]: ",
+        "[^f]",
+        "{#i .c k=\"v\" %c%}",
+        "[t](javascript:x)",
+        "![alt](img)",
+        "$`x`",
+        "---",
+    ]
+    let n_chunks: u64 = t.uint_span(1u64, 18u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..n_chunks {
+        let idx: u64 = t.pick(16u64)
+        buf.push_str(tokens[idx])
+        if t.bool() {
+            buf.push_byte(10u8)
+        }
+    }
+    let src: str = bytes_to_str(move buf)
+    let doc: Document = parse(src)
+    let h_safe: str = document_to_html_with_options(doc, HtmlOptions.safe())
+    assert !h_safe.contains("href=\"javascript:")
+    assert !h_safe.contains("src=\"javascript:")
+    let j: str = to_json(doc)
+    let j_bytes: Vec<u8> = std.bytes.of_str(j)
+    let cur: std.json.Cursor = std.json.Cursor.new(j_bytes.view_of())
+    assert cur.field("type")?.as_str()? == "document"
+}

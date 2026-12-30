@@ -1,0 +1,429 @@
+/// Djot AST, streaming events, and parser configuration types.
+namespace djot
+
+/// Default maximum container nesting depth to defend against pathological inputs.
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Half-open byte range `[start, end)` within the normalized Djot source text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Creates a [[Span]] covering `[start, end)`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Length in bytes of `s`.
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Returns `true` if `s` has zero length.
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Configuration options for parsing Djot documents.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum block/inline container nesting depth (default `64`, clamped to `>= 1`).
+    pub max_depth: u64 = 64u64,
+    /// Enable Djot smart punctuation (`"..."`, `'...'`, `---`, `--`, `...`, directional quotes).
+    pub smart_punctuation: bool = true,
+    /// Accept `___` (3+ underscores on a line) as a thematic break in addition to `---` and `***`.
+    pub allow_underscore_thematic_break: bool = true,
+}
+
+/// Returns the default [[ParseOptions]].
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_DEPTH,
+        smart_punctuation: true,
+        allow_underscore_thematic_break: true,
+    }
+}
+
+/// Column alignment in a Djot pipe table.
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    Unspecified,
+    Left,
+    Center,
+    Right,
+}
+
+/// Bullet marker character for unordered and task lists.
+@derive(Copy, Eq, Show)
+pub enum ListBulletType {
+    /// `-`
+    Dash,
+    /// `*`
+    Star,
+    /// `+`
+    Plus,
+}
+
+/// Numbering scheme for ordered lists.
+@derive(Copy, Eq, Show)
+pub enum OrderedListNumbering {
+    /// Decimal digits (`1.`).
+    Decimal,
+    /// Lowercase ASCII letters (`a.`).
+    AlphaLower,
+    /// Uppercase ASCII letters (`A.`).
+    AlphaUpper,
+    /// Lowercase Roman numerals (`i.`).
+    RomanLower,
+    /// Uppercase Roman numerals (`I.`).
+    RomanUpper,
+}
+
+/// Delimiter style around an ordered list number.
+@derive(Copy, Eq, Show)
+pub enum OrderedListStyle {
+    /// `1.`
+    Period,
+    /// `1)`
+    Paren,
+    /// `(1)`
+    ParenParen,
+}
+
+/// Kind of a Djot list container.
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    Unordered { bullet: ListBulletType },
+    Ordered { numbering: OrderedListNumbering, style: OrderedListStyle, start: u64 },
+    Task { bullet: ListBulletType },
+}
+
+/// Resolution status of a bracketed link or image.
+@derive(Copy, Eq, Show)
+pub enum SpanLinkType {
+    /// `[text](url)`
+    Inline,
+    /// `[text][ref]` or `[text][]` resolved to a link definition or heading.
+    Reference,
+    /// `[text][missing]` with no matching definition or heading.
+    Unresolved,
+}
+
+/// Kind of a link element.
+@derive(Copy, Eq, Show)
+pub enum LinkType {
+    /// Bracketed link (`[text](url)`, `[text][ref]`, `[text][]`).
+    Span { kind: SpanLinkType },
+    /// `<https://...>`
+    AutoLink,
+    /// `<user@example.com>`
+    Email,
+}
+
+/// Container element opened by [[Event.Start]] and closed by [[Event.End]].
+@derive(Eq, Show)
+pub enum Container {
+    Document,
+    Section { id: str },
+    Blockquote,
+    Div { class: str },
+    List { kind: ListKind, tight: bool },
+    ListItem,
+    TaskListItem { checked: bool },
+    DescriptionList,
+    DescriptionTerm,
+    DescriptionDetails,
+    Footnote { label: str },
+    Table,
+    Caption,
+    TableRow { head: bool },
+    TableCell { alignment: Alignment, head: bool },
+    Paragraph,
+    Heading { level: u16, has_section: bool, id: str },
+    CodeBlock { language: str },
+    RawBlock { format: str },
+    LinkDefinition { label: str },
+    Span,
+    Link { destination: str, kind: LinkType },
+    Image { source: str, kind: SpanLinkType },
+    Verbatim,
+    Math { display: bool },
+    RawInline { format: str },
+    Subscript,
+    Superscript,
+    Insert,
+    Delete,
+    Strong,
+    Emphasis,
+    Mark,
+}
+
+/// Returns `true` if `c` is a block-level container or leaf block.
+pub fn Container.is_block(c: Container) -> bool {
+    match c {
+        .Section { .. }
+        | .Blockquote
+        | .Div { .. }
+        | .List { .. }
+        | .ListItem
+        | .TaskListItem { .. }
+        | .DescriptionList
+        | .DescriptionTerm
+        | .DescriptionDetails
+        | .Footnote { .. }
+        | .Table
+        | .Caption
+        | .TableRow { .. }
+        | .TableCell { .. }
+        | .Paragraph
+        | .Heading { .. }
+        | .CodeBlock { .. }
+        | .RawBlock { .. }
+        | .LinkDefinition { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `c` is a block container that holds child blocks.
+pub fn Container.is_block_container(c: Container) -> bool {
+    match c {
+        .Section { .. }
+        | .Blockquote
+        | .Div { .. }
+        | .List { .. }
+        | .ListItem
+        | .TaskListItem { .. }
+        | .DescriptionList
+        | .DescriptionDetails
+        | .Footnote { .. }
+        | .Table
+        | .TableRow { .. } => true,
+        _ => false,
+    }
+}
+
+/// Streaming Djot parser event (faithful to `jotdown::Event`).
+@derive(Eq, Show)
+pub enum Event {
+    Start { container: Container, attrs: Attributes, span: Span },
+    End { container: Container, span: Span },
+    Str { text: str, span: Span },
+    FootnoteReference { label: str, span: Span },
+    Symbol { name: str, span: Span },
+    LeftSingleQuote { span: Span },
+    RightSingleQuote { span: Span },
+    LeftDoubleQuote { span: Span },
+    RightDoubleQuote { span: Span },
+    Ellipsis { span: Span },
+    EnDash { span: Span },
+    EmDash { span: Span },
+    NonBreakingSpace { span: Span },
+    Softbreak { span: Span },
+    Hardbreak { span: Span },
+    Escape { span: Span },
+    Blankline { span: Span },
+    ThematicBreak { attrs: Attributes, span: Span },
+    Attributes { attrs: Attributes, span: Span },
+}
+
+/// Link reference definition collected in the document (`[label]: url`).
+@derive(Eq, Show)
+pub struct LinkDef {
+    pub label: str,
+    pub url: str,
+    pub attrs: Attributes,
+}
+
+/// Footnote definition collected in the document (`[^label]: ...`).
+@derive(Eq, Show)
+pub struct FootnoteDef {
+    pub label: str,
+    /// Indices into [[Document.blocks]].
+    pub children: Vec<u64>,
+    pub attrs: Attributes,
+}
+
+/// Semantic kind of a block AST node in [[Document.blocks]].
+@derive(Eq, Show)
+pub enum BlockKind {
+    Section { id: str, children: Vec<u64> },
+    Heading { level: u16, id: str, has_section: bool, inlines: Vec<u64> },
+    Paragraph { inlines: Vec<u64> },
+    ThematicBreak,
+    Blockquote { children: Vec<u64> },
+    Div { class: str, children: Vec<u64> },
+    CodeBlock { language: str, code: str },
+    RawBlock { format: str, content: str },
+    List { kind: ListKind, tight: bool, items: Vec<u64> },
+    ListItem { children: Vec<u64> },
+    TaskListItem { checked: bool, children: Vec<u64> },
+    DescriptionList { items: Vec<u64> },
+    DescriptionTerm { inlines: Vec<u64> },
+    DescriptionDetails { children: Vec<u64> },
+    Table { caption: Option<Vec<u64>>, caption_attrs: Attributes, rows: Vec<u64> },
+    TableRow { head: bool, cells: Vec<u64> },
+    TableCell { alignment: Alignment, head: bool, inlines: Vec<u64> },
+    LinkDefinition { label: str, url: str },
+    Footnote { label: str, children: Vec<u64> },
+    DanglingAttributes,
+}
+
+/// A block node stored in the flat arena [[Document.blocks]].
+@derive(Eq, Show)
+pub struct BlockNode {
+    pub kind: BlockKind,
+    pub attrs: Attributes,
+    pub span: Span,
+}
+
+/// Semantic kind of an inline AST node in [[Document.inlines]].
+@derive(Eq, Show)
+pub enum InlineKind {
+    Str { text: str },
+    Emphasis { children: Vec<u64> },
+    Strong { children: Vec<u64> },
+    Mark { children: Vec<u64> },
+    Insert { children: Vec<u64> },
+    Delete { children: Vec<u64> },
+    Superscript { children: Vec<u64> },
+    Subscript { children: Vec<u64> },
+    Span { children: Vec<u64> },
+    Verbatim { text: str },
+    Math { display: bool, text: str },
+    RawInline { format: str, content: str },
+    Link { destination: str, kind: LinkType, children: Vec<u64> },
+    Image { source: str, kind: SpanLinkType, children: Vec<u64> },
+    FootnoteReference { label: str },
+    Symbol { name: str },
+    LeftSingleQuote,
+    RightSingleQuote,
+    LeftDoubleQuote,
+    RightDoubleQuote,
+    Ellipsis,
+    EnDash,
+    EmDash,
+    NonBreakingSpace,
+    Softbreak,
+    Hardbreak,
+    DanglingAttributes,
+}
+
+/// An inline node stored in the flat arena [[Document.inlines]].
+@derive(Eq, Show)
+pub struct InlineNode {
+    pub kind: InlineKind,
+    pub attrs: Attributes,
+    pub span: Span,
+}
+
+/// Summary record returned by [[Document.headings]].
+@derive(Eq, Show)
+pub struct HeadingInfo {
+    pub level: u16,
+    pub id: str,
+    pub text: str,
+    pub block_id: u64,
+}
+
+/// Summary record returned by [[Document.links]].
+@derive(Eq, Show)
+pub struct LinkInfo {
+    pub destination: str,
+    pub text: str,
+    pub kind: LinkType,
+}
+
+/// Parsed Djot document holding both the flat-arena AST and the canonical event stream.
+@derive(Eq, Show)
+pub struct Document {
+    /// Top-level block indices into `blocks`.
+    pub root_blocks: Vec<u64>,
+    /// Flat arena of all block nodes.
+    pub blocks: Vec<BlockNode>,
+    /// Flat arena of all inline nodes.
+    pub inlines: Vec<InlineNode>,
+    /// Link reference definitions found anywhere in the document.
+    pub link_defs: Vec<LinkDef>,
+    /// Footnote definitions found anywhere in the document.
+    pub footnotes: Vec<FootnoteDef>,
+    /// Full event stream produced by the parser.
+    pub events: Vec<Event>,
+}
+
+/// Parses an ordered list marker value according to its [[OrderedListNumbering]].
+priv fn parse_ordered_number(numbering: OrderedListNumbering, src: str, start: u64, end: u64) -> u64 {
+    match numbering {
+        .Decimal => {
+            let acc: u64 = 0u64
+            let i: u64 = start
+            while i < end {
+                let d: u64 = (src.byte(i) - 48u8).to_u64()
+                // Guard against overflow on pathological long digit strings.
+                if acc <= (std.u64.MAX - d) / 10u64 {
+                    acc = acc * 10u64 + d
+                } else {
+                    return std.u64.MAX
+                }
+                i += 1u64
+            }
+            acc
+        },
+        .AlphaLower | .AlphaUpper => {
+            let base: u8 = if numbering is .AlphaLower { 97u8 } else { 65u8 }
+            let weight: u64 = 1u64
+            let sum: u64 = 0u64
+            let i: u64 = end
+            while i > start {
+                i -= 1u64
+                let b: u8 = src.byte(i)
+                let digit: u64 = (b - base + 1u8).to_u64()
+                sum += weight * digit
+                weight *= 26u64
+            }
+            sum
+        },
+        .RomanLower | .RomanUpper => {
+            let prev: u64 = 0u64
+            let sum: u64 = 0u64
+            let i: u64 = end
+            while i > start {
+                i -= 1u64
+                let v: u64 = roman_digit_value(src.byte(i))
+                if v < prev {
+                    if sum >= v {
+                        sum -= v
+                    } else {
+                        sum = 0u64
+                    }
+                } else {
+                    sum += v
+                }
+                prev = v
+            }
+            sum
+        },
+    }
+}
+
+priv fn roman_digit_value(b: u8) -> u64 {
+    match b {
+        105u8 | 73u8 => 1u64,   // i / I
+        118u8 | 86u8 => 5u64,   // v / V
+        120u8 | 88u8 => 10u64,  // x / X
+        108u8 | 76u8 => 50u64,  // l / L
+        99u8 | 67u8 => 100u64,  // c / C
+        100u8 | 68u8 => 500u64, // d / D
+        109u8 | 77u8 => 1000u64, // m / M
+        _ => 0u64,
+    }
+}
+
+priv fn bullet_from_byte(b: u8) -> ListBulletType {
+    match b {
+        42u8 => .Star,
+        43u8 => .Plus,
+        _ => .Dash,
+    }
+}

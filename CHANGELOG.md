@@ -2,6 +2,15 @@
 
 All notable changes to `Blood-Libs/djot` will be documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Zero-copy LF fast path & hybrid small-vec tables (`djot.blood`):** skip full-document `str.clone()` when `std.bytes.find_byte(13)` finds no `\r`; replace upfront `std.SecureMap` allocations for `link_defs`, `headings_by_text`, and `used_ids` with hybrid small-vec (`<= 16` entries, zero SipHash/map overhead on typical documents) + lazy `SecureMap` fallback; replace `headings_by_loc` map with `O(log H)` binary search; pre-allocate `Vec<Event>` and fuse `finalize_and_emit_inline_events` over a borrowed `[InlineEvent]` slice (eliminating intermediate event Vec, bounds traps, and COW checks); bypass `InlineEngine` on plain multi-line blocks.
+- **Zero-trap inline lexer & reusable workspace (`inline.blood`):** replace `Option<LexToken>` `sret(24)` with a `.Eof` sentinel, remove `next_tok` lookahead (shrinking `InlineLexer` 48B → 24B), fold non-special `.`/`-`/`=`/`+`/`!`/`\` runs directly in `InlineLexer.next` (`0 traps, 0 memcpys, 0 calls`), reuse a single `InlineEngine` workspace across blocks, and expand `is_plain_inline_bytes` bypass.
+- **Zero-revalidation HTML5 renderer (`html.blood`):** switch `HtmlRenderer.out`, `escape_html_text`, and `escape_html_attr` to `std.text.Builder` (`finish()` transfers owned `str` in O(1) without UTF-8 re-validation); use hybrid small-vec + lazy `SecureMap` for footnote definitions; add `has_indent` fast newline path, single-switch `render_start`/`render_end`, SIMD `find_byte3` text escaping, and zero-alloc source-order attribute emission.
+- **Byte-slice block & attribute parsing (`block.blood`, `attr.blood`, `ast.blood`):** 256-byte `CHAR_CLASS` LUT, byte-slice attribute validators/parsers, direct `[u8]` block scanning (avoiding SSO checks), SIMD `find_byte` line splitting and `find_byte3` pipe-table scanning, compacted `<= 64B` copy structs, and in-place `block_continues(mut kind)`.
+- **Verification:** `blood profile djot --prove` improved from `560 proved, 313 checked (69.0% loop-proved)` to `857 proved, 162 checked (87.1% loop-proved)`; VM BIR benchmark steps reduced `45.23M → 28.34M` (`1.60×` total, `1.75×` inside `djot`) with bit-exact HTML output; 0 `unsafe`, `caps: []`, 36/36 tests passing.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

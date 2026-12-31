@@ -24,7 +24,6 @@ priv enum LexSymbol {
     Caret,
     ExclaimBracket,
     Lt,
-    Pipe,
     Quote1,
     Quote2,
     Tilde,
@@ -41,6 +40,7 @@ priv enum LexSeq {
 
 @derive(Copy, Eq, Show)
 priv enum LexKind {
+    Eof,
     Text,
     Newline,
     Nbsp,
@@ -63,236 +63,215 @@ priv struct InlineLexer {
     priv end: u64,
     priv pos: u64,
     priv escape: bool,
-    priv next_tok: Option<LexToken>,
     priv verbatim: bool,
 }
 
-priv fn inline_lexer_new(start: u64, end: u64) -> InlineLexer {
-    InlineLexer.new(start, end)
-}
-
-priv fn inline_lexer_next(mut lex: InlineLexer, src: str) -> Option<LexToken> {
-    lex.next(src)
-}
-
+@inline(always)
 priv fn InlineLexer.new(start: u64, end: u64) -> InlineLexer {
     InlineLexer {
         end,
         pos: start,
         escape: false,
-        next_tok: .None,
         verbatim: false,
     }
 }
 
+@inline(always)
 priv fn InlineLexer.ahead_start(lex: InlineLexer) -> u64 {
-    match lex.next_tok {
-        .Some(t) => lex.pos - t.len,
-        .None => lex.pos,
-    }
+    lex.pos
 }
 
-priv fn InlineLexer.is_ahead_empty(lex: InlineLexer) -> bool {
-    lex.ahead_start() >= lex.end
-}
-
+@inline(always)
+@overflow(wrap)
 priv fn InlineLexer.skip_ahead(mut lex: InlineLexer, n: u64) {
-    let base: u64 = lex.ahead_start()
-    let target: u64 = if base + n <= lex.end { base + n } else { lex.end }
+    let target: u64 = if lex.pos + n <= lex.end { lex.pos + n } else { lex.end }
     lex.pos = target
     lex.escape = false
-    lex.next_tok = .None
     lex.verbatim = false
 }
 
-priv fn InlineLexer.peek(mut lex: InlineLexer, src: str) -> Option<LexToken> {
-    if lex.next_tok is .None {
-        lex.next_tok = lex.raw_token(src)
-    }
-    lex.next_tok
-}
-
-priv fn InlineLexer.next(mut lex: InlineLexer, src: str) -> Option<LexToken> {
-    if lex.next_tok is .Some(t) {
-        lex.next_tok = .None
-        return .Some(t)
-    }
-    lex.next_merged_token(src)
-}
-
-priv fn InlineLexer.next_merged_token(mut lex: InlineLexer, src: str) -> Option<LexToken> {
-    let .Some(cur) = lex.raw_token(src) else {
-        return .None
-    }
-    if cur.kind is .Text {
-        let total_len: u64 = cur.len
-        lex.next_tok = lex.raw_token(src)
-        while lex.next_tok is .Some(nxt) {
-            if nxt.kind is .Text {
-                total_len += nxt.len
-                lex.next_tok = lex.raw_token(src)
-            } else {
-                break
-            }
-        }
-        return .Some(LexToken { kind: .Text, len: total_len })
-    }
-    .Some(cur)
-}
-
-priv fn InlineLexer.raw_token(mut lex: InlineLexer, src: str) -> Option<LexToken> {
-    if lex.pos >= lex.end {
-        return .None
-    }
-    let start: u64 = lex.pos
-
-    let kind: LexKind = if lex.escape {
-        lex.escape = false
-        let c: u8 = src.byte(lex.pos)
-        lex.pos += 1u64
-        if c == 10u8 {
-            .Hardbreak
-        } else if c == 9u8 || c == 32u8 {
-            let scan: u64 = lex.pos
-            while scan < lex.end && (src.byte(scan) == 32u8 || src.byte(scan) == 9u8) {
-                scan += 1u64
-            }
-            if scan < lex.end && src.byte(scan) == 10u8 {
-                lex.pos = scan + 1u64
-                .Hardbreak
-            } else if c == 32u8 {
-                .Nbsp
-            } else {
-                .Text
-            }
-        } else {
-            .Text
-        }
-    } else {
-        while lex.pos < lex.end && !is_inline_special(src.byte(lex.pos)) {
-            lex.pos += 1u64
-        }
-        if start < lex.pos {
-            .Text
-        } else {
-            let c: u8 = src.byte(lex.pos)
-            lex.pos += 1u64
-            match c {
-                10u8 => .Newline,
-                92u8 => { // '\'
-                    if lex.pos < lex.end {
-                        let nxt: u8 = src.byte(lex.pos)
-                        if is_ascii_ws(nxt) || is_ascii_punct(nxt) {
-                            lex.escape = !lex.verbatim
-                            .Escape
-                        } else {
-                            .Text
-                        }
-                    } else {
-                        .Text
-                    }
-                },
-                91u8 => .Open { delim: .Bracket }, // '['
-                93u8 => .Close { delim: .Bracket }, // ']'
-                40u8 => .Open { delim: .Paren }, // '('
-                41u8 => .Close { delim: .Paren }, // ')'
-                123u8 => { // '{'
-                    if lex.pos < lex.end {
-                        let nxt: u8 = src.byte(lex.pos)
-                        let exp: Option<LexDelimiter> = match nxt {
-                            42u8 => .Some(.BraceAsterisk),   // '*'
-                            94u8 => .Some(.BraceCaret),      // '^'
-                            61u8 => .Some(.BraceEqual),      // '='
-                            45u8 => .Some(.BraceHyphen),     // '-'
-                            43u8 => .Some(.BracePlus),       // '+'
-                            126u8 => .Some(.BraceTilde),     // '~'
-                            95u8 => .Some(.BraceUnderscore), // '_'
-                            39u8 => .Some(.BraceQuote1),     // '\''
-                            34u8 => .Some(.BraceQuote2),     // '"'
-                            _ => .None,
-                        }
-                        match exp {
-                            .Some(d) => {
-                                lex.pos += 1u64
-                                .Open { delim: d }
-                            },
-                            .None => .Open { delim: .Brace },
-                        }
-                    } else {
-                        .Open { delim: .Brace }
-                    }
-                },
-                125u8 => .Close { delim: .Brace }, // '}'
-                42u8 => lex.maybe_close_brace(src, .Sym { sym: .Asterisk }, .BraceAsterisk),
-                94u8 => lex.maybe_close_brace(src, .Sym { sym: .Caret }, .BraceCaret),
-                61u8 => lex.maybe_close_brace(src, .Text, .BraceEqual),
-                43u8 => lex.maybe_close_brace(src, .Text, .BracePlus),
-                126u8 => lex.maybe_close_brace(src, .Sym { sym: .Tilde }, .BraceTilde),
-                95u8 => lex.maybe_close_brace(src, .Sym { sym: .Underscore }, .BraceUnderscore),
-                39u8 => lex.maybe_close_brace(src, .Sym { sym: .Quote1 }, .BraceQuote1),
-                34u8 => lex.maybe_close_brace(src, .Sym { sym: .Quote2 }, .BraceQuote2),
-                45u8 => { // '-'
-                    if lex.pos < lex.end && src.byte(lex.pos) == 125u8 {
-                        lex.pos += 1u64
-                        .Close { delim: .BraceHyphen }
-                    } else {
-                        while lex.pos < lex.end && src.byte(lex.pos) == 45u8 {
-                            if lex.pos + 1u64 < lex.end && src.byte(lex.pos + 1u64) == 125u8 {
-                                break
-                            }
-                            lex.pos += 1u64
-                        }
-                        .Seq { seq: .Hyphen }
-                    }
-                },
-                33u8 => { // '!'
-                    if lex.pos < lex.end && src.byte(lex.pos) == 91u8 {
-                        lex.pos += 1u64
-                        .Sym { sym: .ExclaimBracket }
-                    } else {
-                        .Text
-                    }
-                },
-                60u8 => .Sym { sym: .Lt },    // '<'
-                124u8 => .Sym { sym: .Pipe }, // '|'
-                58u8 => .Sym { sym: .Colon }, // ':'
-                96u8 => { // '`'
-                    while lex.pos < lex.end && src.byte(lex.pos) == 96u8 {
-                        lex.pos += 1u64
-                    }
-                    .Seq { seq: .Backtick }
-                },
-                46u8 => { // '.'
-                    while lex.pos < lex.end && src.byte(lex.pos) == 46u8 {
-                        lex.pos += 1u64
-                    }
-                    .Seq { seq: .Period }
-                },
-                _ => .Text,
-            }
-        }
-    }
-
-    .Some(LexToken { kind, len: lex.pos - start })
-}
-
-priv fn InlineLexer.maybe_close_brace(mut lex: InlineLexer, src: str, fallback: LexKind, d: LexDelimiter) -> LexKind {
-    if lex.pos < lex.end && src.byte(lex.pos) == 125u8 {
-        lex.pos += 1u64
-        .Close { delim: d }
-    } else {
-        fallback
-    }
-}
-
-priv fn is_inline_special(c: u8) -> bool {
-    match c {
-        92u8 | 91u8 | 93u8 | 40u8 | 41u8 | 123u8 | 125u8
-        | 42u8 | 94u8 | 61u8 | 43u8 | 126u8 | 95u8 | 39u8
-        | 34u8 | 45u8 | 33u8 | 60u8 | 124u8 | 58u8 | 96u8
-        | 46u8 | 10u8 => true,
+@inline(always)
+priv fn is_brace_delim_second(b: u8) -> bool {
+    match b {
+        42u8 | 94u8 | 61u8 | 45u8 | 43u8 | 126u8 | 95u8 | 39u8 | 34u8 => true,
         _ => false,
     }
+}
+
+@inline(always)
+priv fn InlineLexer.peek_is_open_brace(lex: InlineLexer, sb: [u8]) -> bool {
+    let slen: u64 = sb.len()
+    let end: u64 = if lex.end <= slen { lex.end } else { slen }
+    let p: u64 = lex.pos
+    p < end && sb[p] == 123u8 && (p + 1u64 >= end || !is_brace_delim_second(sb[p + 1u64]))
+}
+
+/// Scans the next token from `sb` with zero `sret` (16-byte register return) and in-place
+/// merging of plain-text runs across false-alarm punctuation (`.`, `-`, `=`, `+`, `!`, `\`).
+@inline
+@overflow(wrap)
+priv fn InlineLexer.next(mut lex: InlineLexer, sb: [u8]) -> LexToken {
+    let slen: u64 = sb.len()
+    let end: u64 = if lex.end <= slen { lex.end } else { slen }
+    let p: u64 = lex.pos
+    if p >= end {
+        return LexToken { kind: .Eof, len: 0u64 }
+    }
+    let start: u64 = p
+
+    if lex.escape {
+        lex.escape = false
+        let c: u8 = sb[p]
+        p = p + 1u64
+        if c == 10u8 {
+            lex.pos = p
+            return LexToken { kind: .Hardbreak, len: p - start }
+        } else if c == 9u8 || c == 32u8 {
+            let scan: u64 = p
+            while scan < end && (sb[scan] == 32u8 || sb[scan] == 9u8) {
+                scan = scan + 1u64
+            }
+            if scan < end && sb[scan] == 10u8 {
+                lex.pos = scan + 1u64
+                return LexToken { kind: .Hardbreak, len: lex.pos - start }
+            } else if c == 32u8 {
+                lex.pos = p
+                return LexToken { kind: .Nbsp, len: p - start }
+            }
+            // Escaped tab not before newline: fall through to merge following plain text.
+        }
+        // Escaped punctuation/character: fall through into plain-text scan loop!
+    }
+
+    // Tight LUT scan over plain text, folding non-special `.`, `-`, `=`, `+`, `!`, `\` in place!
+    while p < end {
+        while p < end && (CHAR_CLASS[sb[p].to_u64()] & CC_INLINE) == 0u8 {
+            p = p + 1u64
+        }
+        if p >= end {
+            break
+        }
+        let c: u8 = sb[p]
+        if c == 46u8 { // '.' — only `...` (3+) is special
+            if p + 2u64 < end && sb[p + 1u64] == 46u8 && sb[p + 2u64] == 46u8 {
+                break
+            }
+            p = p + 1u64
+            if p < end && sb[p] == 46u8 {
+                p = p + 1u64
+            }
+            continue
+        } else if c == 45u8 { // '-' — only `--` (2+) or `-}` is special
+            if p + 1u64 < end && (sb[p + 1u64] == 45u8 || sb[p + 1u64] == 125u8) {
+                break
+            }
+            p = p + 1u64
+            continue
+        } else if c == 61u8 || c == 43u8 { // '=' | '+' — only `=}` / `+}` is special
+            if p + 1u64 < end && sb[p + 1u64] == 125u8 {
+                break
+            }
+            p = p + 1u64
+            continue
+        } else if c == 33u8 { // '!' — only `![` is special
+            if p + 1u64 < end && sb[p + 1u64] == 91u8 {
+                break
+            }
+            p = p + 1u64
+            continue
+        } else if c == 92u8 { // '\' — only before ASCII ws or punct is special
+            if p + 1u64 < end && (CHAR_CLASS[sb[p + 1u64].to_u64()] & (CC_WS | CC_PUNCT)) != 0u8 {
+                break
+            }
+            p = p + 1u64
+            continue
+        } else {
+            break
+        }
+    }
+
+    if start < p {
+        lex.pos = p
+        return LexToken { kind: .Text, len: p - start }
+    }
+
+    let c: u8 = sb[p]
+    p = p + 1u64
+    let kind: LexKind = match c {
+        10u8 => .Newline,
+        92u8 => { // '\' (known followed by ws/punct from loop above)
+            lex.escape = !lex.verbatim
+            .Escape
+        },
+        91u8 => .Open { delim: .Bracket }, // '['
+        93u8 => .Close { delim: .Bracket }, // ']'
+        40u8 => .Open { delim: .Paren }, // '('
+        41u8 => .Close { delim: .Paren }, // ')'
+        123u8 => { // '{'
+            if p < end {
+                let nxt: u8 = sb[p]
+                match nxt {
+                    42u8 => { p = p + 1u64; .Open { delim: .BraceAsterisk } },
+                    94u8 => { p = p + 1u64; .Open { delim: .BraceCaret } },
+                    61u8 => { p = p + 1u64; .Open { delim: .BraceEqual } },
+                    45u8 => { p = p + 1u64; .Open { delim: .BraceHyphen } },
+                    43u8 => { p = p + 1u64; .Open { delim: .BracePlus } },
+                    126u8 => { p = p + 1u64; .Open { delim: .BraceTilde } },
+                    95u8 => { p = p + 1u64; .Open { delim: .BraceUnderscore } },
+                    39u8 => { p = p + 1u64; .Open { delim: .BraceQuote1 } },
+                    34u8 => { p = p + 1u64; .Open { delim: .BraceQuote2 } },
+                    _ => .Open { delim: .Brace },
+                }
+            } else {
+                .Open { delim: .Brace }
+            }
+        },
+        125u8 => .Close { delim: .Brace }, // '}'
+        42u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceAsterisk } } else { .Sym { sym: .Asterisk } },
+        94u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceCaret } } else { .Sym { sym: .Caret } },
+        61u8 => { p = p + 1u64; .Close { delim: .BraceEqual } },
+        43u8 => { p = p + 1u64; .Close { delim: .BracePlus } },
+        126u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceTilde } } else { .Sym { sym: .Tilde } },
+        95u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceUnderscore } } else { .Sym { sym: .Underscore } },
+        39u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceQuote1 } } else { .Sym { sym: .Quote1 } },
+        34u8 => if p < end && sb[p] == 125u8 { p = p + 1u64; .Close { delim: .BraceQuote2 } } else { .Sym { sym: .Quote2 } },
+        45u8 => { // '-' (known followed by '-' or '}')
+            if p < end && sb[p] == 125u8 {
+                p = p + 1u64
+                .Close { delim: .BraceHyphen }
+            } else {
+                while p < end && sb[p] == 45u8 {
+                    if p + 1u64 < end && sb[p + 1u64] == 125u8 {
+                        break
+                    }
+                    p = p + 1u64
+                }
+                .Seq { seq: .Hyphen }
+            }
+        },
+        33u8 => { // '!' (known followed by '[')
+            p = p + 1u64
+            .Sym { sym: .ExclaimBracket }
+        },
+        60u8 => .Sym { sym: .Lt },    // '<'
+        58u8 => .Sym { sym: .Colon }, // ':'
+        96u8 => { // '`'
+            while p < end && sb[p] == 96u8 {
+                p = p + 1u64
+            }
+            .Seq { seq: .Backtick }
+        },
+        46u8 => { // '.' (known 3+ dots)
+            while p < end && sb[p] == 46u8 {
+                p = p + 1u64
+            }
+            .Seq { seq: .Period }
+        },
+        _ => .Text,
+    }
+
+    lex.pos = p
+    LexToken { kind, len: p - start }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +369,7 @@ priv struct OpenerEntry {
     priv event_idx: u64,
 }
 
+@inline(always)
 priv fn opener_from_token(kind: LexKind, smart_quotes: bool) -> Option<InlineOpener> {
     match kind {
         .Sym { sym: .Asterisk } => .Some(.Strong { dir: .Bi }),
@@ -413,6 +393,7 @@ priv fn opener_from_token(kind: LexKind, smart_quotes: bool) -> Option<InlineOpe
     }
 }
 
+@inline(always)
 priv fn opener_closed_by(op: InlineOpener, kind: LexKind) -> bool {
     match op {
         .Span { .. } => kind is .Close { delim: .Bracket },
@@ -434,6 +415,7 @@ priv fn opener_closed_by(op: InlineOpener, kind: LexKind) -> bool {
     }
 }
 
+@inline(always)
 priv fn opener_is_bidirectional(op: InlineOpener) -> bool {
     match op {
         .Strong { dir: .Bi }
@@ -462,12 +444,8 @@ priv enum AttrTarget {
     Word,
 }
 
-priv struct InlineParseOutput {
-    priv events: Vec<InlineEvent>,
-    priv store_strs: Vec<str>,
-    priv store_attrs: Vec<Attributes>,
-}
-
+/// Reusable inline engine & scratch buffers shared across all leaf blocks of a document
+/// (zero per-block Vec allocations, zero `std.mem.take` struct swaps).
 priv struct InlineEngine {
     priv lines: Vec<Span>,
     priv line_idx: u64,
@@ -476,41 +454,96 @@ priv struct InlineEngine {
     priv lexer: InlineLexer,
     priv openers: Vec<OpenerEntry>,
     priv events: Vec<InlineEvent>,
-    priv verbatim: Option<VerbatimState>,
+    priv in_verbatim: bool,
+    priv verbatim: VerbatimState,
     priv store_strs: Vec<str>,
     priv store_attrs: Vec<Attributes>,
     priv smart_punctuation: bool,
     priv max_depth: u64,
 }
 
-/// Parses all inline lines of a single leaf block into a finalized sequence of [[InlineEvent]]s.
-priv fn parse_inline_lines(
-    src: str,
-    move lines: Vec<Span>,
-    smart_punctuation: bool,
-    max_depth: u64,
-) -> InlineParseOutput {
-    if lines.is_empty() {
-        return InlineParseOutput { events: [], store_strs: [], store_attrs: [] }
-    }
-    let first_line: Span = lines[0u64]
-    let eng: InlineEngine = InlineEngine {
-        lines,
+priv fn inline_engine_new(smart_punctuation: bool, max_depth: u64) -> InlineEngine {
+    InlineEngine {
+        lines: Vec.with_capacity<Span>(16u64),
         line_idx: 0u64,
-        span_line: first_line,
-        span: Span.new(first_line.start, first_line.start),
-        lexer: InlineLexer.new(first_line.start, first_line.end),
-        openers: [],
-        events: [],
-        verbatim: .None,
-        store_strs: [],
-        store_attrs: [],
+        span_line: Span.new(0u64, 0u64),
+        span: Span.new(0u64, 0u64),
+        lexer: InlineLexer.new(0u64, 0u64),
+        openers: Vec.with_capacity<OpenerEntry>(16u64),
+        events: Vec.with_capacity<InlineEvent>(64u64),
+        in_verbatim: false,
+        verbatim: VerbatimState {
+            event_opener: 0u64,
+            len_opener: 0u64,
+            non_ws_seen: false,
+            has_last_non_ws: false,
+            last_non_ws_is_backtick: false,
+            last_non_ws_skip_idx: 0u64,
+        },
+        store_strs: Vec.with_capacity<str>(8u64),
+        store_attrs: Vec.with_capacity<Attributes>(8u64),
         smart_punctuation,
         max_depth,
     }
-    eng.run(src)
 }
 
+/// Returns `true` if `sb[start..end]` contains zero active inline markup / smart punctuation
+/// (allows lone `.`, lone `-`, `=`, `+`, `!`, `(`, `)`, `}` so plain sentences bypass InlineEngine!).
+@inline
+@overflow(wrap)
+priv fn is_plain_inline_bytes(sb: [u8], start: u64, end: u64) -> bool {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
+    let i: u64 = start
+    while i < lim {
+        let b: u8 = sb[i]
+        if (CHAR_CLASS[b.to_u64()] & CC_INLINE) != 0u8 {
+            if b == 46u8 { // '.' — only `...` is active
+                if i + 2u64 < lim && sb[i + 1u64] == 46u8 && sb[i + 2u64] == 46u8 {
+                    return false
+                }
+            } else if b == 45u8 { // '-' — only `--` or `-}` is active
+                if i + 1u64 < lim && (sb[i + 1u64] == 45u8 || sb[i + 1u64] == 125u8) {
+                    return false
+                }
+            } else if b == 61u8 || b == 43u8 { // '=' | '+' — only `=}` / `+}` is active
+                if i + 1u64 < lim && sb[i + 1u64] == 125u8 {
+                    return false
+                }
+            } else if b == 33u8 { // '!' — only `![` is active
+                if i + 1u64 < lim && sb[i + 1u64] == 91u8 {
+                    return false
+                }
+            } else if b == 40u8 || b == 41u8 || b == 125u8 {
+                // '(', ')', '}' cannot trigger anything without an accompanying '[', ']', or '{'.
+            } else {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Resets `eng` in place (preserving all Vec capacities) and parses `eng.lines` into `eng.events`.
+@inline
+priv fn inline_engine_parse_current_lines(mut eng: InlineEngine, src: str, sb: [u8]) {
+    eng.openers.clear()
+    eng.events.clear()
+    eng.store_strs.clear()
+    eng.store_attrs.clear()
+    eng.in_verbatim = false
+    if eng.lines.is_empty() {
+        return
+    }
+    let first_line: Span = eng.lines[0u64]
+    eng.line_idx = 0u64
+    eng.span_line = first_line
+    eng.span = Span.new(first_line.start, first_line.start)
+    eng.lexer = InlineLexer.new(first_line.start, first_line.end)
+    eng.run_raw(src, sb)
+}
+
+@inline(always)
 priv fn InlineEngine.set_line(mut eng: InlineEngine, idx: u64) {
     eng.line_idx = idx
     let line: Span = eng.lines[idx]
@@ -519,57 +552,107 @@ priv fn InlineEngine.set_line(mut eng: InlineEngine, idx: u64) {
     eng.lexer = InlineLexer.new(line.start, line.end)
 }
 
-priv fn InlineEngine.eat(mut eng: InlineEngine, src: str) -> Option<LexToken> {
-    let tok: Option<LexToken> = eng.lexer.next(src)
-    if tok is .Some(t) {
-        eng.span.end += t.len
-    }
+@inline(always)
+@overflow(wrap)
+priv fn InlineEngine.eat(mut eng: InlineEngine, sb: [u8]) -> LexToken {
+    let tok: LexToken = eng.lexer.next(sb)
+    eng.span.end = eng.span.end + tok.len
     tok
 }
 
+@inline(always)
 priv fn InlineEngine.push_ev(mut eng: InlineEngine, kind: InlineEventKind, sp: Span) {
     eng.events.push(InlineEvent { kind, span: sp })
 }
 
+@inline(always)
 priv fn InlineEngine.push_cur(mut eng: InlineEngine, kind: InlineEventKind) {
     let sp: Span = eng.span
     eng.events.push(InlineEvent { kind, span: sp })
 }
 
-priv fn InlineEngine.run(mut eng: InlineEngine, src: str) -> InlineParseOutput {
+@overflow(wrap)
+priv fn InlineEngine.run_raw(mut eng: InlineEngine, src: str, sb: [u8]) {
     while true {
         eng.span.start = eng.span.end
-        let tok_opt: Option<LexToken> = eng.eat(src)
-        match tok_opt {
-            .Some(tok) => {
-                if !eng.try_verbatim(src, tok)
-                    && !eng.try_attributes(src, tok)
-                    && !eng.try_autolink(src, tok)
-                    && !eng.try_symbol(src, tok)
-                    && !eng.try_footnote_ref(src, tok)
-                    && !eng.try_container(src, tok)
-                    && !eng.try_atom(tok)
-                {
+        let tok: LexToken = eng.eat(sb)
+        if tok.kind is .Eof {
+            if eng.line_idx + 1u64 < eng.lines.len() {
+                let was_verbatim: bool = eng.lexer.verbatim
+                let next_idx: u64 = eng.line_idx + 1u64
+                eng.set_line(next_idx)
+                eng.lexer.verbatim = was_verbatim
+                continue
+            }
+            break
+        }
+        if eng.in_verbatim {
+            eng.handle_verbatim_token(src, sb, tok)
+            continue
+        }
+        // Direct single-switch token dispatch: .Text and common atoms take 0 extra calls!
+        match tok.kind {
+            .Text => {
+                eng.push_cur(.Str)
+            },
+            .Newline => {
+                eng.push_cur(.Atom { atom: .Softbreak })
+            },
+            .Hardbreak => {
+                eng.push_cur(.Atom { atom: .Hardbreak })
+            },
+            .Escape => {
+                eng.push_cur(.Atom { atom: .Escape })
+            },
+            .Nbsp => {
+                eng.push_cur(.Atom { atom: .Nbsp })
+            },
+            .Seq { seq: .Backtick } => {
+                if !eng.try_open_verbatim(sb, tok) {
                     eng.push_cur(.Str)
                 }
             },
-            .None => {
-                if eng.line_idx + 1u64 < eng.lines.len() {
-                    let was_verbatim: bool = eng.lexer.verbatim
-                    let next_idx: u64 = eng.line_idx + 1u64
-                    eng.set_line(next_idx)
-                    eng.lexer.verbatim = was_verbatim
-                } else {
-                    break
+            .Open { delim: .Brace } => {
+                if !eng.scan_attributes(src, sb, .Word, true) {
+                    eng.push_cur(.Str)
+                }
+            },
+            .Sym { sym: .Lt } => {
+                if !eng.try_autolink(sb) {
+                    eng.push_cur(.Str)
+                }
+            },
+            .Sym { sym: .Colon } => {
+                if !eng.try_symbol(sb) {
+                    eng.push_cur(.Str)
+                }
+            },
+            .Open { delim: .Bracket } => {
+                if !eng.try_footnote_ref(sb) && !eng.try_container(src, sb, tok) {
+                    eng.push_cur(.Str)
+                }
+            },
+            .Seq { seq: .Period | .Hyphen } => {
+                if !eng.try_atom(tok) {
+                    eng.push_cur(.Str)
+                }
+            },
+            .Open { delim: .Paren } | .Close { delim: .Brace } | .Eof => {
+                eng.push_cur(.Str)
+            },
+            _ => {
+                if !eng.try_container(src, sb, tok) && !eng.try_atom(tok) {
+                    eng.push_cur(.Str)
                 }
             },
         }
     }
 
     // Automatically close unclosed verbatim / math span at block end.
-    if eng.verbatim is .Some(vs) {
+    if eng.in_verbatim {
+        let vs: VerbatimState = eng.verbatim
         eng.lexer.verbatim = false
-        eng.verbatim = .None
+        eng.in_verbatim = false
         if vs.event_opener < eng.events.len() {
             if eng.events[vs.event_opener].kind is .Enter { cont } {
                 let end_pos: u64 = eng.span.end
@@ -577,34 +660,19 @@ priv fn InlineEngine.run(mut eng: InlineEngine, src: str) -> InlineParseOutput {
             }
         }
     }
-
-    // Post-pass: drop placeholders & empty strings, merge adjacent Str events,
-    // and apply trailing word attributes (`word{.cls}` -> `<span class="cls">word</span>`).
-    let final_events: Vec<InlineEvent> = finalize_inline_events(src, eng.events)
-    InlineParseOutput {
-        events: final_events,
-        store_strs: std.mem.take(mut eng.store_strs),
-        store_attrs: std.mem.take(mut eng.store_attrs),
-    }
 }
 
-priv fn InlineEngine.ahead_raw_format(mut eng: InlineEngine, src: str) -> Option<Span> {
-    let peeked: Option<LexToken> = eng.lexer.peek(src)
-    let is_brace_eq: bool = match peeked {
-        .Some(t) => t.kind is .Open { delim: .BraceEqual },
-        .None => false,
-    }
-    if !is_brace_eq {
-        return .None
-    }
-    let ahead_pos: u64 = eng.lexer.ahead_start()
-    if ahead_pos + 2u64 > eng.lexer.end {
+@overflow(wrap)
+priv fn InlineEngine.ahead_raw_format(mut eng: InlineEngine, sb: [u8]) -> Option<Span> {
+    let ahead_pos: u64 = eng.lexer.pos
+    let end: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
+    if ahead_pos + 2u64 > end || sb[ahead_pos] != 123u8 || sb[ahead_pos + 1u64] != 61u8 {
         return .None
     }
     let i: u64 = ahead_pos + 2u64
     let closed: bool = false
-    while i < eng.lexer.end {
-        let c: u8 = src.byte(i)
+    while i < end {
+        let c: u8 = sb[i]
         if c == 123u8 { // '{'
             return .None
         }
@@ -615,11 +683,11 @@ priv fn InlineEngine.ahead_raw_format(mut eng: InlineEngine, src: str) -> Option
         if is_ascii_ws(c) {
             return .None
         }
-        i += 1u64
+        i = i + 1u64
     }
     let fmt_len: u64 = i - (ahead_pos + 2u64)
     if closed && fmt_len > 0u64 {
-        let _ = eng.eat(src) // consume '{='
+        let _ = eng.eat(sb) // consume '{='
         let fmt_start: u64 = eng.span.end
         let fmt_end: u64 = fmt_start + fmt_len
         eng.lexer.skip_ahead(fmt_len + 1u64) // skip format + '}'
@@ -629,98 +697,101 @@ priv fn InlineEngine.ahead_raw_format(mut eng: InlineEngine, src: str) -> Option
     }
 }
 
-priv fn InlineEngine.try_verbatim(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
-    if eng.verbatim is .Some(vs) {
-        let is_closing: bool = first.kind is .Seq { seq: .Backtick } && first.len == vs.len_opener
-        if is_closing {
-            let raw_fmt: Option<Span> = eng.ahead_raw_format(src)
-            if raw_fmt is .Some(fsp) {
-                eng.events[vs.event_opener].kind = .Enter {
-                    cont: .RawFormat { fmt_start: fsp.start, fmt_end: fsp.end },
-                }
-                eng.span.end = fsp.end + 1u64
+@overflow(wrap)
+priv fn InlineEngine.handle_verbatim_token(mut eng: InlineEngine, src: str, sb: [u8], first: LexToken) {
+    let vs: VerbatimState = eng.verbatim
+    let is_closing: bool = first.kind is .Seq { seq: .Backtick } && first.len == vs.len_opener
+    if is_closing {
+        let raw_fmt: Option<Span> = eng.ahead_raw_format(sb)
+        if raw_fmt is .Some(fsp) {
+            eng.events[vs.event_opener].kind = .Enter {
+                cont: .RawFormat { fmt_start: fsp.start, fmt_end: fsp.end },
             }
-            let opener_cont: InlineContainer = match eng.events[vs.event_opener].kind {
-                .Enter { cont } => cont,
-                _ => .Verbatim,
-            }
-            if vs.has_last_non_ws && vs.last_non_ws_is_backtick {
-                if vs.last_non_ws_skip_idx <= eng.events.len() {
-                    eng.events.truncate(vs.last_non_ws_skip_idx)
-                }
-            }
-            eng.push_cur(.Exit { cont: opener_cont })
-            eng.lexer.verbatim = false
-            eng.verbatim = .None
-
-            if raw_fmt is .None {
-                let next_is_brace: bool = match eng.lexer.peek(src) {
-                    .Some(t) => t.kind is .Open { delim: .Brace },
-                    .None => false,
-                }
-                if next_is_brace && vs.event_opener > 0u64 {
-                    let _ = eng.scan_attributes(
-                        src,
-                        .Container { e_placeholder: vs.event_opener - 1u64 },
-                        false,
-                    )
-                }
-            }
-            return true
+            eng.span.end = fsp.end + 1u64
         }
-
-        // Inside verbatim span: check symmetric space trimming around backticks.
-        let is_ws_only: bool = true
-        let idx: u64 = eng.span.start
-        while idx < eng.span.end {
-            if !is_ascii_ws(src.byte(idx)) {
-                is_ws_only = false
-                break
-            }
-            idx += 1u64
+        let opener_cont: InlineContainer = match eng.events[vs.event_opener].kind {
+            .Enter { cont } => cont,
+            _ => .Verbatim,
         }
-
-        if is_ws_only {
-            if !vs.non_ws_seen {
-                let next_is_inner_bt: bool = match eng.lexer.peek(src) {
-                    .Some(t) => t.kind is .Seq { seq: .Backtick } && t.len != vs.len_opener,
-                    .None => false,
-                }
-                if next_is_inner_bt {
-                    return true // strip leading space before inner backtick
-                }
+        if vs.has_last_non_ws && vs.last_non_ws_is_backtick {
+            if vs.last_non_ws_skip_idx <= eng.events.len() {
+                eng.events.truncate(vs.last_non_ws_skip_idx)
             }
-        } else {
-            let next_vs: VerbatimState = VerbatimState {
-                event_opener: vs.event_opener,
-                len_opener: vs.len_opener,
-                non_ws_seen: true,
-                has_last_non_ws: true,
-                last_non_ws_is_backtick: first.kind is .Seq { seq: .Backtick },
-                last_non_ws_skip_idx: eng.events.len() + 1u64,
-            }
-            eng.verbatim = .Some(next_vs)
         }
-        eng.push_cur(.Str)
-        return true
+        eng.push_cur(.Exit { cont: opener_cont })
+        eng.lexer.verbatim = false
+        eng.in_verbatim = false
+
+        if raw_fmt is .None {
+            if eng.lexer.peek_is_open_brace(sb) && vs.event_opener > 0u64 {
+                let _ = eng.scan_attributes(
+                    src,
+                    sb,
+                    .Container { e_placeholder: vs.event_opener - 1u64 },
+                    false,
+                )
+            }
+        }
+        return
     }
 
-    if first.kind is .Seq { seq: .Backtick } {
-        if first.len > 255u64 {
-            return false
+    // Inside verbatim span: check symmetric space trimming around backticks.
+    let is_ws_only: bool = true
+    let idx: u64 = eng.span.start
+    let end: u64 = if eng.span.end <= sb.len() { eng.span.end } else { sb.len() }
+    while idx < end {
+        if !is_ascii_ws(sb[idx]) {
+            is_ws_only = false
+            break
         }
-        let cont: InlineContainer = .Verbatim
-        let ev_len: u64 = eng.events.len()
-        if ev_len > 0u64 {
-            let last_ev: InlineEvent = eng.events[ev_len - 1u64]
-            if last_ev.kind is .Str && last_ev.span.end == eng.span.start && last_ev.span.len() > 0u64 {
-                let sp_end: u64 = last_ev.span.end
-                let last_b: u8 = src.byte(sp_end - 1u8.to_u64())
-                let escaped_1: bool = sp_end >= 2u64 && src.byte(sp_end - 2u64) == 92u8
+        idx = idx + 1u64
+    }
+
+    if is_ws_only {
+        if !vs.non_ws_seen {
+            let p: u64 = eng.lexer.pos
+            let lim: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
+            if p < lim && sb[p] == 96u8 {
+                let q: u64 = p + 1u64
+                while q < lim && sb[q] == 96u8 {
+                    q = q + 1u64
+                }
+                if q - p != vs.len_opener {
+                    return // strip leading space before inner backtick
+                }
+            }
+        }
+    } else {
+        eng.verbatim = VerbatimState {
+            event_opener: vs.event_opener,
+            len_opener: vs.len_opener,
+            non_ws_seen: true,
+            has_last_non_ws: true,
+            last_non_ws_is_backtick: first.kind is .Seq { seq: .Backtick },
+            last_non_ws_skip_idx: eng.events.len() + 1u64,
+        }
+    }
+    eng.push_cur(.Str)
+}
+
+@overflow(wrap)
+priv fn InlineEngine.try_open_verbatim(mut eng: InlineEngine, sb: [u8], first: LexToken) -> bool {
+    if first.len > 255u64 {
+        return false
+    }
+    let cont: InlineContainer = .Verbatim
+    let ev_len: u64 = eng.events.len()
+    if ev_len > 0u64 {
+        let last_ev: InlineEvent = eng.events[ev_len - 1u64]
+        if last_ev.kind is .Str && last_ev.span.end == eng.span.start && last_ev.span.len() > 0u64 {
+            let sp_end: u64 = last_ev.span.end
+            if sp_end <= sb.len() {
+                let last_b: u8 = sb[sp_end - 1u64]
+                let escaped_1: bool = sp_end >= 2u64 && sb[sp_end - 2u64] == 92u8
                 if last_b == 36u8 && !escaped_1 { // '$'
                     let num_dollar: u64 = if last_ev.span.len() > 1u64
-                        && src.byte(sp_end - 2u64) == 36u8
-                        && !(sp_end >= 3u64 && src.byte(sp_end - 3u64) == 92u8)
+                        && sb[sp_end - 2u64] == 36u8
+                        && !(sp_end >= 3u64 && sb[sp_end - 3u64] == 92u8)
                     {
                         cont = .DisplayMath
                         2u64
@@ -734,40 +805,34 @@ priv fn InlineEngine.try_verbatim(mut eng: InlineEngine, src: str, first: LexTok
                 }
             }
         }
-        eng.push_ev(.Placeholder, Span.new(eng.span.start, eng.span.start))
-        eng.lexer.verbatim = true
-        eng.verbatim = .Some(VerbatimState {
-            event_opener: eng.events.len(),
-            len_opener: first.len,
-            non_ws_seen: false,
-            has_last_non_ws: false,
-            last_non_ws_is_backtick: false,
-            last_non_ws_skip_idx: 0u64,
-        })
-        eng.push_cur(.Enter { cont })
-        return true
     }
-
-    false
-}
-
-priv fn InlineEngine.try_attributes(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
-    if first.kind is .Open { delim: .Brace } {
-        return eng.scan_attributes(src, .Word, true)
+    eng.push_ev(.Placeholder, Span.new(eng.span.start, eng.span.start))
+    eng.lexer.verbatim = true
+    eng.in_verbatim = true
+    eng.verbatim = VerbatimState {
+        event_opener: eng.events.len(),
+        len_opener: first.len,
+        non_ws_seen: false,
+        has_last_non_ws: false,
+        last_non_ws_is_backtick: false,
+        last_non_ws_skip_idx: 0u64,
     }
-    false
+    eng.push_cur(.Enter { cont })
+    true
 }
 
 /// Scans one or more consecutive (and potentially multi-line) `{...}` attribute blocks
 /// starting at the current position. Returns `true` if a valid attribute block was consumed.
+@overflow(wrap)
 priv fn InlineEngine.scan_attributes(
     mut eng: InlineEngine,
     src: str,
+    sb: [u8],
     target: AttrTarget,
     opener_eaten: bool,
 ) -> bool {
     let start_attr: u64 = if opener_eaten { eng.span.end - 1u64 } else { eng.span.end }
-    if start_attr >= src.len() || src.byte(start_attr) != 123u8 {
+    if start_attr >= sb.len() || sb[start_attr] != 123u8 {
         return false
     }
 
@@ -780,7 +845,7 @@ priv fn InlineEngine.scan_attributes(
     let cur_end: u64 = eng.span_line.end
     let validator: AttrValidator = attr_validator_new()
 
-    let res: Option<u64> = attr_validator_feed(mut validator, src, cur_start, cur_end)
+    let res: Option<u64> = attr_validator_feed_bytes(mut validator, sb, cur_start, cur_end)
     while true {
         match res {
             .Some(len) => {
@@ -790,10 +855,10 @@ priv fn InlineEngine.scan_attributes(
                 valid_lines = cur_rel_line
                 end_attr = cur_start + len
                 valid_line_end = cur_end
-                if end_attr < cur_end && src.byte(end_attr) == 123u8 {
+                if end_attr < cur_end && end_attr < sb.len() && sb[end_attr] == 123u8 {
                     cur_start = end_attr
                     attr_validator_restart(mut validator)
-                    res = attr_validator_feed(mut validator, src, cur_start, cur_end)
+                    res = attr_validator_feed_bytes(mut validator, sb, cur_start, cur_end)
                 } else {
                     break
                 }
@@ -801,11 +866,11 @@ priv fn InlineEngine.scan_attributes(
             .None => {
                 let next_abs: u64 = eng.line_idx + cur_rel_line + 1u64
                 if next_abs < eng.lines.len() {
-                    cur_rel_line += 1u64
+                    cur_rel_line = cur_rel_line + 1u64
                     let nl: Span = eng.lines[next_abs]
                     cur_start = nl.start
                     cur_end = nl.end
-                    res = attr_validator_feed(mut validator, src, cur_start, cur_end)
+                    res = attr_validator_feed_bytes(mut validator, sb, cur_start, cur_end)
                 } else {
                     break
                 }
@@ -829,7 +894,7 @@ priv fn InlineEngine.scan_attributes(
 
     // Advance engine line/lexer cursor to `end_attr` on line `eng.line_idx + valid_lines`.
     if valid_lines > 0u64 {
-        eng.line_idx += valid_lines
+        eng.line_idx = eng.line_idx + valid_lines
         eng.span_line = eng.lines[eng.line_idx]
     }
     eng.span = Span.new(start_attr, end_attr)
@@ -858,16 +923,16 @@ priv fn InlineEngine.scan_attributes(
             let last_i: u64 = eng.events.len() - 1u64
             if ph + 1u64 < eng.events.len() && eng.events[ph + 1u64].kind is .Str {
                 let open_sp: Span = eng.events[ph + 1u64].span
-                if open_sp.len() == 2u64 && src[open_sp.start..open_sp.end] == "![" {
+                if open_sp.len() == 2u64 && open_sp.end <= sb.len() && sb[open_sp.start] == 33u8 && sb[open_sp.start + 1u64] == 91u8 {
                     // Lexed as image opener `![`, but turned into `!` + `[span]{attrs}`!
                     let bang_ev: InlineEvent = InlineEvent {
                         kind: .Str,
                         span: Span.new(open_sp.start, open_sp.start + 1u64),
                     }
                     vec_insert_inline_event(mut eng.events, ph, bang_ev)
-                    ph += 1u64
-                    last_i += 1u64
-                    eng.events[ph + 1u64].span.start += 1u64
+                    ph = ph + 1u64
+                    last_i = last_i + 1u64
+                    eng.events[ph + 1u64].span.start = eng.events[ph + 1u64].span.start + 1u64
                 }
                 eng.events[ph + 1u64].kind = .Enter { cont: .Span }
                 eng.events[last_i].kind = .Exit { cont: .Span }
@@ -892,16 +957,15 @@ priv fn vec_insert_inline_event(mut v: Vec<InlineEvent>, idx: u64, item: InlineE
     v[idx] = item
 }
 
-priv fn InlineEngine.try_autolink(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
-    if !(first.kind is .Sym { sym: .Lt }) {
-        return false
-    }
+@overflow(wrap)
+priv fn InlineEngine.try_autolink(mut eng: InlineEngine, sb: [u8]) -> bool {
     let start_pos: u64 = eng.lexer.ahead_start()
+    let end: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
     let i: u64 = start_pos
     let closed: bool = false
     let is_url: bool = false
-    while i < eng.lexer.end {
-        let c: u8 = src.byte(i)
+    while i < end {
+        let c: u8 = sb[i]
         if c == 60u8 { // '<'
             return false
         }
@@ -915,7 +979,7 @@ priv fn InlineEngine.try_autolink(mut eng: InlineEngine, src: str, first: LexTok
         if c == 58u8 || c == 64u8 { // ':' or '@'
             is_url = true
         }
-        i += 1u64
+        i = i + 1u64
     }
     let url_len: u64 = i - start_pos
     if closed && is_url {
@@ -933,26 +997,22 @@ priv fn InlineEngine.try_autolink(mut eng: InlineEngine, src: str, first: LexTok
     false
 }
 
-priv fn InlineEngine.try_symbol(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
-    if !(first.kind is .Sym { sym: .Colon }) {
-        return false
-    }
+@overflow(wrap)
+priv fn InlineEngine.try_symbol(mut eng: InlineEngine, sb: [u8]) -> bool {
     let start_pos: u64 = eng.lexer.ahead_start()
+    let end: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
     let i: u64 = start_pos
     let closed: bool = false
-    while i < eng.lexer.end {
-        let c: u8 = src.byte(i)
+    while i < end {
+        let c: u8 = sb[i]
         if c == 58u8 { // ':'
             closed = true
             break
         }
-        if is_ascii_ws(c) {
+        if !is_sym_name_byte(c) {
             return false
         }
-        if !(is_ascii_alnum(c) || c == 45u8 || c == 43u8 || c == 95u8) {
-            return false
-        }
-        i += 1u64
+        i = i + 1u64
     }
     if closed {
         let name_len: u64 = i - start_pos
@@ -966,23 +1026,19 @@ priv fn InlineEngine.try_symbol(mut eng: InlineEngine, src: str, first: LexToken
     false
 }
 
-priv fn InlineEngine.try_footnote_ref(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
-    if !(first.kind is .Open { delim: .Bracket }) {
+@overflow(wrap)
+priv fn InlineEngine.try_footnote_ref(mut eng: InlineEngine, sb: [u8]) -> bool {
+    let p: u64 = eng.lexer.pos
+    let end: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
+    if p >= end || sb[p] != 94u8 || (p + 1u64 < end && sb[p + 1u64] == 125u8) {
         return false
     }
-    let next_is_caret: bool = match eng.lexer.peek(src) {
-        .Some(t) => t.kind is .Sym { sym: .Caret },
-        .None => false,
-    }
-    if !next_is_caret {
-        return false
-    }
-    let _ = eng.eat(src) // consume '^'
-    let start_pos: u64 = eng.lexer.ahead_start()
+    let _ = eng.eat(sb) // consume '^'
+    let start_pos: u64 = eng.lexer.pos
     let i: u64 = start_pos
     let closed: bool = false
-    while i < eng.lexer.end {
-        let c: u8 = src.byte(i)
+    while i < end {
+        let c: u8 = sb[i]
         if c == 91u8 || c == 10u8 { // '[' or '\n'
             return false
         }
@@ -990,7 +1046,7 @@ priv fn InlineEngine.try_footnote_ref(mut eng: InlineEngine, src: str, first: Le
             closed = true
             break
         }
-        i += 1u64
+        i = i + 1u64
     }
     if closed {
         let lbl_len: u64 = i - start_pos
@@ -1004,12 +1060,13 @@ priv fn InlineEngine.try_footnote_ref(mut eng: InlineEngine, src: str, first: Le
     false
 }
 
-priv fn InlineEngine.try_container(mut eng: InlineEngine, src: str, first: LexToken) -> bool {
+@overflow(wrap)
+priv fn InlineEngine.try_container(mut eng: InlineEngine, src: str, sb: [u8], first: LexToken) -> bool {
     // Search backwards for a matching open delimiter.
     let found_idx: Option<u64> = .None
     let scan: u64 = eng.openers.len()
     while scan > 0u64 {
-        scan -= 1u64
+        scan = scan - 1u64
         if opener_closed_by(eng.openers[scan].opener, first.kind) {
             found_idx = .Some(scan)
             break
@@ -1032,15 +1089,17 @@ priv fn InlineEngine.try_container(mut eng: InlineEngine, src: str, first: LexTo
 
         let is_link_or_span: bool = op is .Link { .. } | .Span { .. }
         let is_empty_cont: bool = e_opener == eng.events.len() - 1u64 && !is_link_or_span
-
-        let ws_before: bool = eng.span.start > 0u64 && is_ascii_ws(src.byte(eng.span.start - 1u64))
-        let blocked_by_ws: bool = opener_is_bidirectional(op) && ws_before
-
-        if !is_empty_cont && !blocked_by_ws {
-            eng.openers.truncate(o)
-            let handled_close: bool = eng.close_opener(src, op, e_attr, e_opener)
-            if handled_close {
-                return true
+        if !is_empty_cont {
+            let blocked_by_ws: bool = opener_is_bidirectional(op)
+                && eng.span.start > 0u64
+                && eng.span.start <= sb.len()
+                && is_ascii_ws(sb[eng.span.start - 1u64])
+            if !blocked_by_ws {
+                eng.openers.truncate(o)
+                let handled_close: bool = eng.close_opener(src, sb, op, e_attr, e_opener)
+                if handled_close {
+                    return true
+                }
             }
         }
     }
@@ -1053,17 +1112,21 @@ priv fn InlineEngine.try_container(mut eng: InlineEngine, src: str, first: LexTo
         return false
     }
 
-    let ahead_pos: u64 = eng.lexer.ahead_start()
-    let ws_after: bool = ahead_pos >= eng.lexer.end || is_ascii_ws(src.byte(ahead_pos))
-    if opener_is_bidirectional(new_op) && ws_after {
-        return false
+    if opener_is_bidirectional(new_op) {
+        let ahead_pos: u64 = eng.lexer.pos
+        let end: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
+        if ahead_pos >= end || is_ascii_ws(sb[ahead_pos]) {
+            return false
+        }
     }
 
-    let ws_before_open: bool = eng.span.start > 0u64 && is_ascii_ws(src.byte(eng.span.start - 1u64))
-    if new_op is .SingleQuoted && !ws_before_open && !eng.events.is_empty() {
-        let last_ev: InlineEvent = eng.events[eng.events.len() - 1u64]
-        if last_ev.kind is .Str {
-            return false
+    if new_op is .SingleQuoted && !eng.events.is_empty() {
+        let ws_before_open: bool = eng.span.start > 0u64 && eng.span.start <= sb.len() && is_ascii_ws(sb[eng.span.start - 1u64])
+        if !ws_before_open {
+            let last_ev: InlineEvent = eng.events[eng.events.len() - 1u64]
+            if last_ev.kind is .Str {
+                return false
+            }
         }
     }
 
@@ -1078,9 +1141,11 @@ priv fn InlineEngine.try_container(mut eng: InlineEngine, src: str, first: LexTo
     true
 }
 
+@overflow(wrap)
 priv fn InlineEngine.close_opener(
     mut eng: InlineEngine,
     src: str,
+    sb: [u8],
     op: InlineOpener,
     e_attr: u64,
     e_opener: u64,
@@ -1123,24 +1188,19 @@ priv fn InlineEngine.close_opener(
             eng.push_cur(.Atom { atom: .Quote { ty: .Double, left: false } })
         },
         .Span { ty } => {
-            let peek_delim: Option<LexDelimiter> = match eng.lexer.peek(src) {
-                .Some(t) => match t.kind {
-                    .Open { delim: .Bracket } => .Some(.Bracket),
-                    .Open { delim: .Paren } => .Some(.Paren),
-                    _ => .None,
-                },
-                .None => .None,
-            }
-            if peek_delim is .Some(d) {
+            let p: u64 = eng.lexer.pos
+            let lim: u64 = if eng.lexer.end <= sb.len() { eng.lexer.end } else { sb.len() }
+            if p < lim && (sb[p] == 91u8 || sb[p] == 40u8) {
+                let is_paren: bool = sb[p] == 40u8
                 eng.push_cur(.Str) // ']'
                 let link_opener: InlineOpener = .Link {
                     event_span: e_opener,
                     image: ty is .Image,
-                    inline: d is .Paren,
+                    inline: is_paren,
                 }
                 eng.openers.push(OpenerEntry { opener: link_opener, event_idx: eng.events.len() })
                 eng.span.start = eng.span.end
-                let _ = eng.eat(src) // consume '[' or '('
+                let _ = eng.eat(sb) // consume '[' or '('
                 eng.push_cur(.Str)
                 return true
             }
@@ -1153,9 +1213,9 @@ priv fn InlineEngine.close_opener(
 
             let spec: str = if spec_start == spec_end && !inline {
                 // Collapsed reference `[text][]`: extract text from inner span events.
-                extract_collapsed_link_label(src, eng.events, event_span, e_opener)
+                extract_collapsed_link_label(sb, eng.events, event_span, e_opener)
             } else if multiline_spec {
-                extract_multiline_link_spec(src, eng.events, e_opener, inline)
+                extract_multiline_link_spec(sb, eng.events, e_opener, inline)
             } else {
                 src[spec_start..spec_end].clone()
             }
@@ -1178,23 +1238,20 @@ priv fn InlineEngine.close_opener(
     }
 
     // Check for trailing inline attributes `{...}`.
-    let next_is_brace: bool = match eng.lexer.peek(src) {
-        .Some(t) => t.kind is .Open { delim: .Brace },
-        .None => false,
-    }
-    if next_is_brace {
+    if eng.lexer.peek_is_open_brace(sb) {
         let target: AttrTarget = if op is .SingleQuoted | .DoubleQuoted {
             .Word
         } else {
             .Container { e_placeholder: e_attr }
         }
-        let _ = eng.scan_attributes(src, target, false)
+        let _ = eng.scan_attributes(src, sb, target, false)
     }
     true
 }
 
+@overflow(wrap)
 priv fn extract_collapsed_link_label(
-    src: str,
+    sb: [u8],
     events: Vec<InlineEvent>,
     event_span: u64,
     e_opener: u64,
@@ -1217,8 +1274,8 @@ priv fn extract_collapsed_link_label(
                 _ => false,
             }
             if is_break {
-                if seg_start < seg_end {
-                    out.push_str(src[seg_start..seg_end])
+                if seg_start < seg_end && seg_end <= sb.len() {
+                    out.push_bytes(sb[seg_start..seg_end])
                 }
                 out.push_byte(32u8)
                 seg_start = ev.span.end
@@ -1226,23 +1283,24 @@ priv fn extract_collapsed_link_label(
             } else if seg_end == ev.span.start {
                 seg_end = ev.span.end
             } else {
-                if seg_start < seg_end {
-                    out.push_str(src[seg_start..seg_end])
+                if seg_start < seg_end && seg_end <= sb.len() {
+                    out.push_bytes(sb[seg_start..seg_end])
                 }
                 seg_start = ev.span.start
                 seg_end = ev.span.end
             }
         }
-        i += 1u64
+        i = i + 1u64
     }
-    if seg_start < seg_end {
-        out.push_str(src[seg_start..seg_end])
+    if seg_start < seg_end && seg_end <= sb.len() {
+        out.push_bytes(sb[seg_start..seg_end])
     }
     bytes_to_str(move out)
 }
 
+@overflow(wrap)
 priv fn extract_multiline_link_spec(
-    src: str,
+    sb: [u8],
     events: Vec<InlineEvent>,
     e_opener: u64,
     inline: bool,
@@ -1258,41 +1316,43 @@ priv fn extract_multiline_link_spec(
         if seg_end == ev.span.start {
             seg_end = ev.span.end
         } else {
-            first_part = append_spec_chunk(mut out, src, seg_start, seg_end, inline, first_part)
+            first_part = append_spec_chunk(mut out, sb, seg_start, seg_end, inline, first_part)
             seg_start = ev.span.start
             seg_end = ev.span.end
         }
-        i += 1u64
+        i = i + 1u64
     }
-    let _ = append_spec_chunk(mut out, src, seg_start, seg_end, inline, first_part)
+    let _ = append_spec_chunk(mut out, sb, seg_start, seg_end, inline, first_part)
     bytes_to_str(move out)
 }
 
+@overflow(wrap)
 priv fn append_spec_chunk(
     mut out: std.bytes.Bytes,
-    src: str,
+    sb: [u8],
     start: u64,
     end: u64,
     inline: bool,
     first_part_in: bool,
 ) -> bool {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
     let first_part: bool = first_part_in
     let part_start: u64 = start
     let pos: u64 = start
-    while pos <= end {
-        let at_end: bool = pos == end
-        let is_nl: bool = !at_end && src.byte(pos) == 10u8
+    while pos <= lim {
+        let at_end: bool = pos == lim
+        let is_nl: bool = !at_end && sb[pos] == 10u8
         if at_end || is_nl {
             if part_start < pos {
                 if !inline && !first_part {
                     out.push_byte(32u8)
                 }
-                out.push_str(src[part_start..pos])
+                out.push_bytes(sb[part_start..pos])
                 first_part = false
             }
             part_start = pos + 1u64
         }
-        pos += 1u64
+        pos = pos + 1u64
     }
     first_part
 }
@@ -1380,101 +1440,4 @@ priv fn InlineEngine.try_atom(mut eng: InlineEngine, first: LexToken) -> bool {
         },
         _ => false,
     }
-}
-
-/// Cleans up placeholders, merges contiguous `Str` spans, and attaches word-level attributes
-/// (`word{.cls}` -> `Attributes`, `Enter(Span)`, `Str("word")`, `Exit(Span)`).
-priv fn finalize_inline_events(src: str, raw: Vec<InlineEvent>) -> Vec<InlineEvent> {
-    let out: Vec<InlineEvent> = Vec.with_capacity(raw.len())
-    let i: u64 = 0u64
-    let n: u64 = raw.len()
-    while i < n {
-        let ev: InlineEvent = raw[i]
-        match ev.kind {
-            .Placeholder => {
-                i += 1u64
-            },
-            .Str => {
-                // Skip empty Str unless followed immediately by word attributes.
-                let next_is_word_attr: bool = i + 1u64 < n && match raw[i + 1u64].kind {
-                    .Attributes { container: false, .. } => true,
-                    _ => false,
-                }
-                if ev.span.is_empty() && !next_is_word_attr {
-                    i += 1u64
-                    continue
-                }
-                // Merge contiguous Str and Placeholder events.
-                let sp: Span = ev.span
-                i += 1u64
-                while i < n {
-                    let nxt: InlineEvent = raw[i]
-                    let mergeable: bool = nxt.kind is .Str | .Placeholder
-                    if mergeable && sp.end == nxt.span.start {
-                        sp.end = nxt.span.end
-                        i += 1u64
-                    } else {
-                        break
-                    }
-                }
-                // Check if followed by word attributes (`container == false`).
-                let has_word_attr: bool = i < n && match raw[i].kind {
-                    .Attributes { container: false, .. } => true,
-                    _ => false,
-                }
-                if has_word_attr {
-                    let attr_ev: InlineEvent = raw[i]
-                    // Find last ASCII whitespace inside `sp`.
-                    let last_ws: Option<u64> = .None
-                    let scan: u64 = sp.end
-                    while scan > sp.start {
-                        scan -= 1u64
-                        if is_ascii_ws(src.byte(scan)) {
-                            last_ws = .Some(scan)
-                            break
-                        }
-                    }
-                    let word_sp: Span = match last_ws {
-                        .Some(ws_pos) => {
-                            let ws_after: u64 = ws_pos + 1u64
-                            if sp.start < ws_after {
-                                out.push(InlineEvent {
-                                    kind: .Str,
-                                    span: Span.new(sp.start, ws_after),
-                                })
-                            }
-                            Span.new(ws_after, sp.end)
-                        },
-                        .None => sp,
-                    }
-
-                    if !word_sp.is_empty() {
-                        // Consume Attributes + following Empty marker and wrap `word_sp` in Span.
-                        out.push(attr_ev)
-                        out.push(InlineEvent {
-                            kind: .Enter { cont: .Span },
-                            span: Span.new(word_sp.start, word_sp.start),
-                        })
-                        out.push(InlineEvent { kind: .Str, span: word_sp })
-                        out.push(InlineEvent { kind: .Exit { cont: .Span }, span: attr_ev.span })
-                        i += 1u64 // skip attr_ev
-                        if i < n && raw[i].kind is .Empty {
-                            i += 1u64 // drop dummy Empty
-                        }
-                    } else {
-                        // Dangling attributes after whitespace: keep Attributes + Empty.
-                        out.push(attr_ev)
-                        i += 1u64
-                    }
-                } else if !sp.is_empty() {
-                    out.push(InlineEvent { kind: .Str, span: sp })
-                }
-            },
-            _ => {
-                out.push(ev)
-                i += 1u64
-            },
-        }
-    }
-    out
 }

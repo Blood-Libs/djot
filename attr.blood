@@ -22,6 +22,7 @@ pub enum AttributeKind {
 }
 
 /// Returns the effective attribute key name for `k`, or `.None` for comments.
+@inline(always)
 pub fn AttributeKind.key_name(k: AttributeKind) -> Option<view str> {
     match k {
         .Class => .Some("class"),
@@ -58,16 +59,19 @@ pub struct Attributes {
 }
 
 /// Creates an empty attribute collection.
+@inline(always)
 pub fn Attributes.new() -> Attributes {
     Attributes { entries: [] }
 }
 
 /// Returns `true` if no entries (not even comments) are present.
+@inline(always)
 pub fn Attributes.is_empty(a: Attributes) -> bool {
     a.entries.is_empty()
 }
 
 /// Returns the number of raw entries (including duplicates and comments).
+@inline(always)
 pub fn Attributes.len(a: Attributes) -> u64 {
     a.entries.len()
 }
@@ -103,7 +107,7 @@ pub fn Attributes.contains_key(a: Attributes, key: str) -> bool {
 /// - Returns `.None` if `key` is absent (or if only empty class entries exist).
 pub fn Attributes.get_value(a: Attributes, key: str) -> Option<str> {
     if key == "class" {
-        let raw_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raw_acc: std.text.Builder = std.text.Builder.new()
         for e in a.entries {
             if e.kind.key_name() is .Some(k) {
                 if k == "class" && !e.raw.is_empty() {
@@ -117,7 +121,7 @@ pub fn Attributes.get_value(a: Attributes, key: str) -> Option<str> {
         if raw_acc.is_empty() {
             return .None
         }
-        let combined: str = bytes_to_str(move raw_acc)
+        let combined: str = raw_acc.finish()
         return .Some(unescape_attr_value(combined))
     }
 
@@ -157,7 +161,7 @@ pub fn Attributes.unique_pairs(a: Attributes) -> Vec<AttributePair> {
         }
 
         if key == "class" {
-            let raw_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+            let raw_acc: std.text.Builder = std.text.Builder.new()
             for j in i..n {
                 if a.entries[j].kind.key_name() is .Some(jk) {
                     if jk == "class" && !a.entries[j].raw.is_empty() {
@@ -168,7 +172,7 @@ pub fn Attributes.unique_pairs(a: Attributes) -> Vec<AttributePair> {
                     }
                 }
             }
-            let combined: str = bytes_to_str(move raw_acc)
+            let combined: str = raw_acc.finish()
             out.push(AttributePair { key, value: unescape_attr_value(combined) })
         } else {
             let last_idx: u64 = i
@@ -223,6 +227,7 @@ pub fn parse_attributes(src: str) -> Attributes fails { AttrError } {
 }
 
 /// Parses and appends attributes from `src[start..end]` onto `attrs`.
+@overflow(wrap)
 priv fn append_parsed_attributes(mut attrs: Attributes, src: str, start: u64, end: u64) fails { AttrError } {
     let trimmed_end: u64 = trim_end_ws_index(src, start, end)
     let taken: Attributes = std.mem.take(mut attrs)
@@ -235,16 +240,18 @@ priv fn append_parsed_attributes(mut attrs: Attributes, src: str, start: u64, en
     }
 }
 
-/// Checks whether `src[start..end]` begins with a valid Djot `{...}` attribute block.
+/// Checks whether `sb[start..end]` begins with a valid Djot `{...}` attribute block.
 /// Returns the number of bytes consumed by the first block, or `0` if invalid/incomplete.
-pub fn valid_attr_prefix(src: str, start: u64, end: u64) -> u64 {
+@overflow(wrap)
+priv fn valid_attr_prefix_bytes(sb: [u8], start: u64, end: u64) -> u64 {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
     let st: AttrState = .Start
     let n: u64 = 0u64
     let i: u64 = start
-    while i < end {
-        let c: u8 = src.byte(i)
-        n += 1u64
-        i += 1u64
+    while i < lim {
+        let c: u8 = sb[i]
+        n = n + 1u64
+        i = i + 1u64
         st = attr_state_step(st, c)
         match st {
             .Done => return n,
@@ -255,20 +262,28 @@ pub fn valid_attr_prefix(src: str, start: u64, end: u64) -> u64 {
     0u64
 }
 
-/// Checks whether `src[start..end]` (trimmed of trailing ASCII whitespace) consists
+/// Checks whether `src[start..end]` begins with a valid Djot `{...}` attribute block.
+/// Returns the number of bytes consumed by the first block, or `0` if invalid/incomplete.
+pub fn valid_attr_prefix(src: str, start: u64, end: u64) -> u64 {
+    let sb: [u8] = src
+    valid_attr_prefix_bytes(sb, start, end)
+}
+
+/// Checks whether `sb[start..end]` (trimmed of trailing ASCII whitespace) consists
 /// solely of one or more valid consecutive Djot attribute blocks `{...}` / `{...}{...}`.
-priv fn is_valid_block_attr_line(src: str, start: u64, end: u64) -> bool {
-    let trimmed_end: u64 = trim_end_ws_index(src, start, end)
+@overflow(wrap)
+priv fn is_valid_block_attr_line_bytes(sb: [u8], start: u64, end: u64) -> bool {
+    let trimmed_end: u64 = trim_end_ws_bytes(sb, start, end)
     if start >= trimmed_end {
         return false
     }
     let pos: u64 = start
     while pos < trimmed_end {
-        let n: u64 = valid_attr_prefix(src, pos, trimmed_end)
+        let n: u64 = valid_attr_prefix_bytes(sb, pos, trimmed_end)
         if n == 0u64 {
             return false
         }
-        pos += n
+        pos = pos + n
     }
     pos == trimmed_end
 }
@@ -279,21 +294,25 @@ priv struct AttrValidator {
     priv state: AttrState,
 }
 
+@inline(always)
 priv fn attr_validator_new() -> AttrValidator {
     AttrValidator { state: .Start }
 }
 
+@inline(always)
 priv fn attr_validator_restart(mut v: AttrValidator) {
     v.state = .Start
 }
 
-/// Feeds `src[start..end]` into `v`.
+/// Feeds `sb[start..end]` into `v`.
 /// Returns `.Some(len)` when finished (`len == 0` means invalid), or `.None` if more input is needed.
-priv fn attr_validator_feed(mut v: AttrValidator, src: str, start: u64, end: u64) -> Option<u64> {
+@overflow(wrap)
+priv fn attr_validator_feed_bytes(mut v: AttrValidator, sb: [u8], start: u64, end: u64) -> Option<u64> {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
     let i: u64 = start
-    while i < end {
-        let c: u8 = src.byte(i)
-        i += 1u64
+    while i < lim {
+        let c: u8 = sb[i]
+        i = i + 1u64
         v.state = attr_state_step(v.state, c)
         match v.state {
             .Done => return .Some(i - start),
@@ -310,24 +329,30 @@ priv struct AttrParser {
     priv state: AttrState,
 }
 
+@inline(always)
 priv fn attr_parser_new(move attrs: Attributes) -> AttrParser {
     AttrParser { attrs, state: .Start }
 }
 
+@inline(always)
 priv fn attr_parser_is_done(p: AttrParser) -> bool {
     p.state is .Done
 }
 
+@inline(always)
 priv fn attr_parser_finish(move p: AttrParser) -> Attributes {
     let AttrParser { attrs, .. } = move p
     attrs
 }
 
+@overflow(wrap)
 priv fn attr_parser_parse_span(mut p: AttrParser, src: str, start: u64, end: u64) -> u64 fails { AttrError } {
+    let sb: [u8] = src
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
     let pos_prev: u64 = start
     let pos: u64 = start
-    while pos < end {
-        let c: u8 = src.byte(pos)
+    while pos < lim {
+        let c: u8 = sb[pos]
         let state_next: AttrState = attr_state_step(p.state, c)
         if state_next is .Invalid {
             fail AttrError { pos: pos - start }
@@ -365,7 +390,7 @@ priv fn attr_parser_parse_span(mut p: AttrParser, src: str, start: u64, end: u64
                     attr_extend_last_value(mut p.attrs, seg, true)
                 },
                 .ValueQuoted | .ValueEscape => {
-                    let skip: u64 = if content_start < content_end && src.byte(content_start) == 34u8 { 1u64 } else { 0u64 }
+                    let skip: u64 = if content_start < content_end && sb[content_start] == 34u8 { 1u64 } else { 0u64 }
                     let seg: view str = src[(content_start + skip)..content_end]
                     attr_extend_last_value(mut p.attrs, seg, true)
                 },
@@ -388,15 +413,15 @@ priv fn attr_parser_parse_span(mut p: AttrParser, src: str, start: u64, end: u64
         }
 
         if p.state is .Done {
-            if pos + 1u64 < end && src.byte(pos + 1u64) == 123u8 {
+            if pos + 1u64 < lim && sb[pos + 1u64] == 123u8 {
                 p.state = .Start
             } else {
                 return (pos + 1u64) - start
             }
         }
-        pos += 1u64
+        pos = pos + 1u64
     }
-    end - start
+    lim - start
 }
 
 priv fn attr_extend_last_value(mut attrs: Attributes, seg: view str, space_sep: bool) {
@@ -419,37 +444,36 @@ priv fn attr_extend_last_value(mut attrs: Attributes, seg: view str, space_sep: 
 }
 
 /// Processes backslash escapes of ASCII punctuation inside a raw Djot attribute value.
+@overflow(wrap)
 pub fn unescape_attr_value(raw: str) -> str {
-    let len: u64 = raw.len()
-    let has_bs: bool = for i in 0u64..len {
-        if raw.byte(i) == 92u8 {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_bs {
+    let rb: [u8] = raw
+    let len: u64 = rb.len()
+    let bs: u64 = std.bytes.find_byte(rb, 0u64, len, 92u8)
+    if bs >= len {
         return raw.clone()
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0u64
+    if bs > 0u64 {
+        out.push_bytes(rb[0u64..bs])
+    }
+    let i: u64 = bs
     while i < len {
-        let b: u8 = raw.byte(i)
+        let b: u8 = rb[i]
         if b == 92u8 && i + 1u64 < len {
-            let next: u8 = raw.byte(i + 1u64)
+            let next: u8 = rb[i + 1u64]
             if next == 92u8 {
                 out.push_byte(92u8)
-                i += 2u64
+                i = i + 2u64
             } else if is_ascii_punct(next) {
                 out.push_byte(next)
-                i += 2u64
+                i = i + 2u64
             } else {
                 out.push_byte(92u8)
-                i += 1u64
+                i = i + 1u64
             }
         } else {
             out.push_byte(b)
-            i += 1u64
+            i = i + 1u64
         }
     }
     bytes_to_str(move out)
@@ -611,57 +635,117 @@ priv fn attr_state_step(st: AttrState, c: u8) -> AttrState {
     }
 }
 
-/// Returns `true` if `c` is a valid Djot attribute name byte (`[A-Za-z0-9:_-]`).
-pub fn is_attr_name_byte(c: u8) -> bool {
-    is_ascii_alnum(c) || c == 58u8 || c == 95u8 || c == 45u8
-}
+/// 256-byte bitmask LUT for single-load ASCII classification across block, inline, and attribute parsers.
+/// Bit 0 (1):   ASCII whitespace (` `, `\t`, `\n`, `\x0c`, `\r`)
+/// Bit 1 (2):   ASCII alphanumeric (`0-9`, `A-Z`, `a-z`)
+/// Bit 2 (4):   ASCII punctuation
+/// Bit 3 (8):   Attribute name byte (`[A-Za-z0-9:_-]`)
+/// Bit 4 (16):  Inline lexer special delimiter byte
+/// Bit 5 (32):  Lowercase Roman numeral byte (`i,v,x,l,c,d,m`)
+/// Bit 6 (64):  Uppercase Roman numeral byte (`I,V,X,L,C,D,M`)
+/// Bit 7 (128): Symbol name byte (`[A-Za-z0-9+_-]`)
+const CHAR_CLASS: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 17u8, 0u8, 1u8, 1u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 20u8, 20u8, 4u8, 4u8, 4u8, 4u8, 20u8, 20u8, 20u8, 20u8, 148u8, 4u8, 156u8, 20u8, 4u8,
+    138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 28u8, 4u8, 20u8, 20u8, 4u8, 4u8,
+    4u8, 138u8, 138u8, 202u8, 202u8, 138u8, 138u8, 138u8, 138u8, 202u8, 138u8, 138u8, 202u8, 202u8, 138u8, 138u8,
+    138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 202u8, 138u8, 202u8, 138u8, 138u8, 20u8, 20u8, 20u8, 20u8, 156u8,
+    20u8, 138u8, 138u8, 170u8, 170u8, 138u8, 138u8, 138u8, 138u8, 170u8, 138u8, 138u8, 170u8, 170u8, 138u8, 138u8,
+    138u8, 138u8, 138u8, 138u8, 138u8, 138u8, 170u8, 138u8, 170u8, 138u8, 138u8, 20u8, 4u8, 20u8, 20u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
 
-/// Returns `true` if `c` is ASCII alphanumeric (`[A-Za-z0-9]`).
-priv fn is_ascii_alnum(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+const CC_WS: u8 = 1u8
+const CC_PUNCT: u8 = 4u8
+const CC_ATTR: u8 = 8u8
+const CC_INLINE: u8 = 16u8
+const CC_ROMAN_LO: u8 = 32u8
+const CC_ROMAN_HI: u8 = 64u8
+const CC_SYM_NAME: u8 = 128u8
+
+/// Returns `true` if `c` is a valid Djot attribute name byte (`[A-Za-z0-9:_-]`).
+@inline(always)
+pub fn is_attr_name_byte(c: u8) -> bool {
+    (CHAR_CLASS[c.to_u64()] & CC_ATTR) != 0u8
 }
 
 /// Returns `true` if `c` is ASCII whitespace (` `, `\t`, `\n`, `\x0c`, `\r`).
+@inline(always)
 priv fn is_ascii_ws(c: u8) -> bool {
-    c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8
+    (CHAR_CLASS[c.to_u64()] & CC_WS) != 0u8
 }
 
 /// Returns `true` if `c` is ASCII punctuation (`!`-`/`, `:`-`@`, `[`-`` ` ``, `{`-`~`).
+@inline(always)
 priv fn is_ascii_punct(c: u8) -> bool {
-    (c >= 33u8 && c <= 47u8)
-        || (c >= 58u8 && c <= 64u8)
-        || (c >= 91u8 && c <= 96u8)
-        || (c >= 123u8 && c <= 126u8)
+    (CHAR_CLASS[c.to_u64()] & CC_PUNCT) != 0u8
+}
+
+/// Returns `true` if `c` is a valid Djot symbol name byte (`[A-Za-z0-9+_-]`).
+@inline(always)
+priv fn is_sym_name_byte(c: u8) -> bool {
+    (CHAR_CLASS[c.to_u64()] & CC_SYM_NAME) != 0u8
+}
+
+/// Returns `true` if `c` is an inline lexer delimiter/special byte.
+@inline(always)
+priv fn is_inline_special(c: u8) -> bool {
+    (CHAR_CLASS[c.to_u64()] & CC_INLINE) != 0u8
+}
+
+/// Trims leading ASCII whitespace from `sb[start..end]` and returns the new start index.
+@inline(always)
+@overflow(wrap)
+priv fn trim_start_ws_bytes(sb: [u8], start: u64, end: u64) -> u64 {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
+    let i: u64 = start
+    while i < lim && (CHAR_CLASS[sb[i].to_u64()] & CC_WS) != 0u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+/// Trims trailing ASCII whitespace from `sb[start..end]` and returns the new end index.
+@inline(always)
+@overflow(wrap)
+priv fn trim_end_ws_bytes(sb: [u8], start: u64, end: u64) -> u64 {
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
+    let i: u64 = lim
+    while i > start && (CHAR_CLASS[sb[i - 1u64].to_u64()] & CC_WS) != 0u8 {
+        i = i - 1u64
+    }
+    i
 }
 
 /// Trims leading ASCII whitespace from `src[start..end]` and returns the new start index.
+@inline(always)
 priv fn trim_start_ws_index(src: str, start: u64, end: u64) -> u64 {
-    let i: u64 = start
-    while i < end && is_ascii_ws(src.byte(i)) {
-        i += 1u64
-    }
-    i
+    let sb: [u8] = src
+    trim_start_ws_bytes(sb, start, end)
 }
 
 /// Trims trailing ASCII whitespace from `src[start..end]` and returns the new end index.
+@inline(always)
 priv fn trim_end_ws_index(src: str, start: u64, end: u64) -> u64 {
-    let i: u64 = end
-    while i > start && is_ascii_ws(src.byte(i - 1u64)) {
-        i -= 1u64
-    }
-    i
+    let sb: [u8] = src
+    trim_end_ws_bytes(sb, start, end)
 }
 
-/// Converts a `std.bytes.Bytes` buffer into an owned UTF-8 `str` without ever trapping.
+/// Converts a `std.bytes.Bytes` buffer into an owned UTF-8 `str` in O(1) zero-copy when valid.
+@inline(always)
 priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
     if b.is_empty() {
         return ""
     }
-    try {
-        b.to_str()?
-    } catch {
-        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
-    }
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 /// Pure deterministic `std.SecureMap` constructor (HashDoS-safe, `caps: []`).
@@ -676,6 +760,7 @@ priv fn new_secure_map<V>() -> std.SecureMap<str, V> {
 }
 
 /// Pops the last element of `v`, returning `.None` if empty.
+@inline(always)
 priv fn pop_opt<T>(mut v: Vec<T>) -> Option<T> {
     try {
         .Some(v.pop()?)

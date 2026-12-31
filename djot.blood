@@ -10,8 +10,13 @@ pub fn parse(src: str) -> Document {
 
 /// Parses Djot source text into a [[Document]] using custom [[ParseOptions]].
 pub fn parse_with_options(src: str, opts: ParseOptions) -> Document {
-    let norm: str = normalize_line_endings(src)
-    let events: Vec<Event> = parse_events_normalized(norm, opts)
+    let sb: [u8] = src
+    let events: Vec<Event> = if std.bytes.find_byte(sb, 0u64, sb.len(), 13u8) >= sb.len() {
+        parse_events_normalized(src, opts)
+    } else {
+        let norm: str = normalize_line_endings(src)
+        parse_events_normalized(norm, opts)
+    }
     build_document(move events)
 }
 
@@ -22,40 +27,43 @@ pub fn parse_events(src: str) -> Vec<Event> {
 
 /// Parses Djot source text into a streaming [[Event]] vector using custom [[ParseOptions]].
 pub fn parse_events_with_options(src: str, opts: ParseOptions) -> Vec<Event> {
-    let norm: str = normalize_line_endings(src)
-    parse_events_normalized(norm, opts)
+    let sb: [u8] = src
+    if std.bytes.find_byte(sb, 0u64, sb.len(), 13u8) >= sb.len() {
+        parse_events_normalized(src, opts)
+    } else {
+        let norm: str = normalize_line_endings(src)
+        parse_events_normalized(norm, opts)
+    }
 }
 
-/// Normalizes `\r\n` and lone `\r` to `\n` (fast zero-work path when `\r` is absent).
+/// Normalizes `\r\n` and lone `\r` to `\n` using SIMD `find_byte` chunks and `std.text.Builder`.
+@overflow(wrap)
 priv fn normalize_line_endings(src: str) -> str {
-    let len: u64 = src.len()
-    let has_cr: bool = for i in 0u64..len {
-        if src.byte(i) == 13u8 {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_cr {
+    let sb: [u8] = src
+    let len: u64 = sb.len()
+    let first_cr: u64 = std.bytes.find_byte(sb, 0u64, len, 13u8)
+    if first_cr >= len {
         return src.clone()
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let out: std.text.Builder = std.text.Builder.with_capacity(len)
     let i: u64 = 0u64
-    while i < len {
-        let b: u8 = src.byte(i)
-        if b == 13u8 {
-            out.push_byte(10u8)
-            if i + 1u64 < len && src.byte(i + 1u64) == 10u8 {
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-        } else {
-            out.push_byte(b)
-            i += 1u64
+    let cr: u64 = first_cr
+    while cr < len {
+        if i < cr {
+            out.push_str(src[i..cr])
         }
+        out.push_byte(10u8)
+        if cr + 1u64 < len && sb[cr + 1u64] == 10u8 {
+            i = cr + 2u64
+        } else {
+            i = cr + 1u64
+        }
+        cr = std.bytes.find_byte(sb, i, len, 13u8)
     }
-    bytes_to_str(move out)
+    if i < len {
+        out.push_str(src[i..len])
+    }
+    out.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -69,18 +77,20 @@ priv struct HeadingRecord {
     priv id_override: Option<str>,
 }
 
-priv struct LinkDefRecord {
+priv struct LinkDefEntry {
+    priv label: str,
     priv url: str,
     priv attrs: Attributes,
 }
 
 priv struct PrePass {
-    priv link_defs: std.SecureMap<str, LinkDefRecord>,
-    priv headings_by_loc: std.SecureMap<str, u64>,
-    priv headings_by_text: std.SecureMap<str, u64>,
+    priv link_def_list: Vec<LinkDefEntry>,
+    priv link_defs_map: Option<std.SecureMap<str, u64>>,
+    priv headings_by_text: Option<std.SecureMap<str, u64>>,
     priv headings: Vec<HeadingRecord>,
 }
 
+@inline(always)
 priv fn PrePass.heading_id(pp: PrePass, idx: u64) -> str {
     match pp.headings[idx].id_override {
         .Some(ov) => ov.clone(),
@@ -88,128 +98,254 @@ priv fn PrePass.heading_id(pp: PrePass, idx: u64) -> str {
     }
 }
 
+/// Looks up a heading's resolved ID by source byte offset using O(log H) binary search
+/// (headings are recorded in strictly increasing `location` order; zero allocs, zero hashing).
+@overflow(wrap)
 priv fn PrePass.heading_id_by_location(pp: PrePass, loc: u64) -> Option<str> {
-    let key: str = u64_to_str(loc)
-    match pp.headings_by_loc.get_cloned_str(key) {
-        .Some(idx) => .Some(pp.heading_id(idx)),
-        .None => .None,
+    let lo: u64 = 0u64
+    let hi: u64 = pp.headings.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let mloc: u64 = pp.headings[mid].location
+        if mloc == loc {
+            return .Some(pp.heading_id(mid))
+        } else if mloc < loc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
     }
+    .None
 }
 
+@inline
+@overflow(wrap)
 priv fn PrePass.heading_id_by_label(pp: PrePass, label: str) -> Option<str> {
-    match pp.headings_by_text.get_cloned_str(label) {
-        .Some(idx) => .Some(pp.heading_id(idx)),
-        .None => .None,
+    if pp.headings_by_text is .Some(m) {
+        return match m.get_cloned_str(label) {
+            .Some(idx) => .Some(pp.heading_id(idx)),
+            .None => .None,
+        }
     }
+    let i: u64 = 0u64
+    let n: u64 = pp.headings.len()
+    while i < n {
+        if pp.headings[i].text == label {
+            return .Some(pp.heading_id(i))
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
-priv fn u64_to_str(n: u64) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_u64(n)
-    bytes_to_str(move b)
+@inline
+@overflow(wrap)
+priv fn PrePass.find_link_def_idx(pp: PrePass, label: str) -> Option<u64> {
+    if pp.link_defs_map is .Some(m) {
+        return m.get_cloned_str(label)
+    }
+    let i: u64 = 0u64
+    let n: u64 = pp.link_def_list.len()
+    while i < n {
+        if pp.link_def_list[i].label == label {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
-priv fn run_pre_pass(src: str, blocks: Vec<BlockEvent>, opts: ParseOptions) -> PrePass {
-    let link_defs: std.SecureMap<str, LinkDefRecord> = new_secure_map()
+@overflow(wrap)
+priv fn heading_id_exists(headings: Vec<HeadingRecord>, used_ids_map: Option<std.SecureMap<str, bool>>, cand: str) -> bool {
+    if used_ids_map is .Some(m) {
+        return m.contains_str(cand)
+    }
+    let i: u64 = 0u64
+    let n: u64 = headings.len()
+    while i < n {
+        if headings[i].id_auto == cand {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn run_pre_pass(src: str, sb: [u8], blocks: Vec<BlockEvent>, mut eng: InlineEngine) -> PrePass {
+    let link_def_list: Vec<LinkDefEntry> = []
+    let link_defs_map: Option<std.SecureMap<str, u64>> = .None
     let headings: Vec<HeadingRecord> = []
-    let headings_by_loc: std.SecureMap<str, u64> = new_secure_map()
-    let headings_by_text: std.SecureMap<str, u64> = new_secure_map()
-    let used_ids: std.SecureMap<str, bool> = new_secure_map()
+    let headings_by_text: Option<std.SecureMap<str, u64>> = .None
+    let used_ids_map: Option<std.SecureMap<str, bool>> = .None
 
     let attr_prev: Vec<Span> = []
     let i: u64 = 0u64
     let n: u64 = blocks.len()
+    let slen: u64 = sb.len()
     while i < n {
         let ev_kind: BlockEventKind = blocks[i].kind
         let ev_span: Span = blocks[i].span
         match ev_kind {
             .Enter { node: .Leaf { leaf: .LinkDefinition { label_start, label_end } } } => {
-                let attrs: Attributes = parse_attr_spans(src, attr_prev)
-                attr_prev.clear()
-                let url_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-                i += 1u64
+                let attrs: Attributes = if attr_prev.is_empty() {
+                    Attributes.new()
+                } else {
+                    let a: Attributes = parse_attr_spans(src, attr_prev)
+                    attr_prev.clear()
+                    a
+                }
+                let url_buf: std.text.Builder = std.text.Builder.new()
+                i = i + 1u64
                 while i < n && blocks[i].kind is .Inline {
                     let sp: Span = blocks[i].span
-                    let ts: u64 = trim_start_ws_index(src, sp.start, sp.end)
-                    let te: u64 = trim_end_ws_index(src, ts, sp.end)
+                    let lim: u64 = if sp.end <= slen { sp.end } else { slen }
+                    let ts: u64 = trim_start_ws_bytes(sb, sp.start, lim)
+                    let te: u64 = trim_end_ws_bytes(sb, ts, lim)
                     if ts < te {
                         url_buf.push_str(src[ts..te])
                     }
-                    i += 1u64
+                    i = i + 1u64
                 }
                 let label: str = src[label_start..label_end].clone()
-                let url: str = bytes_to_str(move url_buf)
-                link_defs.insert(move label, LinkDefRecord { url, attrs })
+                let url: str = url_buf.finish()
+
+                // Hybrid small-vec (<= 16 entries, zero SecureMap/SipHash) with O(1) SecureMap fallback.
+                if link_defs_map is .Some(_) {
+                    if std.mem.take(mut link_defs_map) is .Some(map) {
+                        match map.get_cloned_str(label) {
+                            .Some(idx) => {
+                                link_def_list[idx] = LinkDefEntry { label, url, attrs }
+                            },
+                            .None => {
+                                let idx: u64 = link_def_list.len()
+                                map.insert(label.clone(), idx)
+                                link_def_list.push(LinkDefEntry { label, url, attrs })
+                            },
+                        }
+                        link_defs_map = .Some(move map)
+                    }
+                } else {
+                    let updated: bool = false
+                    let li: u64 = 0u64
+                    let ln: u64 = link_def_list.len()
+                    while li < ln {
+                        if link_def_list[li].label == label {
+                            link_def_list[li] = LinkDefEntry { label: label.clone(), url: url.clone(), attrs: attrs.clone() }
+                            updated = true
+                            break
+                        }
+                        li = li + 1u64
+                    }
+                    if !updated {
+                        let idx: u64 = link_def_list.len()
+                        link_def_list.push(LinkDefEntry { label, url, attrs })
+                        if idx >= 16u64 {
+                            let map: std.SecureMap<str, u64> = new_secure_map()
+                            let k: u64 = 0u64
+                            while k < link_def_list.len() {
+                                map.insert(link_def_list[k].label.clone(), k)
+                                k = k + 1u64
+                            }
+                            link_defs_map = .Some(map)
+                        }
+                    }
+                }
                 continue
             },
             .Enter { node: .Leaf { leaf: .Heading { pos, .. } } } => {
-                let attrs: Attributes = parse_attr_spans(src, attr_prev)
-                attr_prev.clear()
-                let id_override: Option<str> = attrs.get_value("id")
+                let id_override: Option<str> = if attr_prev.is_empty() {
+                    .None
+                } else {
+                    let attrs: Attributes = parse_attr_spans(src, attr_prev)
+                    attr_prev.clear()
+                    attrs.get_value("id")
+                }
 
-                let line_spans: Vec<Span> = []
-                i += 1u64
+                eng.lines.clear()
+                i = i + 1u64
                 while i < n && blocks[i].kind is .Inline {
-                    line_spans.push(blocks[i].span)
-                    i += 1u64
+                    eng.lines.push(blocks[i].span)
+                    i = i + 1u64
                 }
 
-                let inl_out: InlineParseOutput = parse_inline_lines(
-                    src,
-                    move line_spans,
-                    opts.smart_punctuation,
-                    opts.max_depth,
-                )
-                let id_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-                let text_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-                let last_ws: bool = true
-
-                for iev in inl_out.events {
-                    match iev.kind {
-                        .Str => {
-                            let seg: str = src[iev.span.start..iev.span.end].clone()
-                            text_buf.push_str(seg)
-                            last_ws = append_heading_id_chars(mut id_buf, seg, last_ws)
-                        },
-                        .Atom { atom: .Softbreak } => {
-                            text_buf.push_byte(32u8)
-                            id_buf.push_byte(45u8)
-                        },
-                        _ => {},
+                let id_buf: std.text.Builder = std.text.Builder.new()
+                let text: str = if eng.lines.len() == 1u64 && is_plain_inline_bytes(sb, eng.lines[0u64].start, eng.lines[0u64].end) {
+                    let sp0: Span = eng.lines[0u64]
+                    let _ = append_heading_id_bytes(mut id_buf, src, sb, sp0.start, sp0.end, true)
+                    src[sp0.start..sp0.end].clone()
+                } else {
+                    inline_engine_parse_current_lines(mut eng, src, sb)
+                    let text_buf: std.text.Builder = std.text.Builder.new()
+                    let last_ws: bool = true
+                    let ev_i: u64 = 0u64
+                    let ev_n: u64 = eng.events.len()
+                    while ev_i < ev_n {
+                        let iev: InlineEvent = eng.events[ev_i]
+                        match iev.kind {
+                            .Str => {
+                                let ss: u64 = iev.span.start
+                                let se: u64 = if iev.span.end <= slen { iev.span.end } else { slen }
+                                if ss < se {
+                                    text_buf.push_str(src[ss..se])
+                                    last_ws = append_heading_id_bytes(mut id_buf, src, sb, ss, se, last_ws)
+                                }
+                            },
+                            .Atom { atom: .Softbreak } => {
+                                text_buf.push_byte(32u8)
+                                id_buf.push_byte(45u8)
+                            },
+                            _ => {},
+                        }
+                        ev_i = ev_i + 1u64
                     }
+                    text_buf.finish()
                 }
 
-                let raw_id: str = bytes_to_str(move id_buf)
-                let trim_id_end: u64 = raw_id.len()
-                while trim_id_end > 0u64 && raw_id.byte(trim_id_end - 1u64) == 45u8 {
-                    trim_id_end -= 1u64
+                let raw_id: str = id_buf.finish()
+                let raw_b: [u8] = raw_id
+                let trim_id_end: u64 = raw_b.len()
+                while trim_id_end > 0u64 && raw_b[trim_id_end - 1u64] == 45u8 {
+                    trim_id_end = trim_id_end - 1u64
                 }
-                let id_auto: str = raw_id[0u64..trim_id_end].clone()
+                let id_auto: str = if trim_id_end == raw_b.len() {
+                    raw_id
+                } else {
+                    raw_id[0u64..trim_id_end].clone()
+                }
 
                 // Deduplicate heading ID (`s-1`, `heading-1`, `heading-2`, ...).
-                if id_auto.is_empty() || used_ids.contains_str(id_auto) {
+                if id_auto.is_empty() || heading_id_exists(headings, used_ids_map, id_auto) {
                     let base: str = if id_auto.is_empty() { "s" } else { id_auto }
                     let num: u64 = 1u64
                     while true {
-                        let cand_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 8u64)
+                        let cand_buf: std.text.Builder = std.text.Builder.with_capacity(base.len() + 8u64)
                         cand_buf.push_str(base)
                         cand_buf.push_byte(45u8)
                         cand_buf.push_u64(num)
-                        let cand: str = bytes_to_str(move cand_buf)
-                        if !used_ids.contains_str(cand) {
+                        let cand: str = cand_buf.finish()
+                        if !heading_id_exists(headings, used_ids_map, cand) {
                             id_auto = cand
                             break
                         }
-                        num += 1u64
+                        num = num + 1u64
                     }
                 }
 
-                used_ids.insert(id_auto.clone(), true)
-                let text: str = bytes_to_str(move text_buf)
                 let h_idx: u64 = headings.len()
-                headings_by_loc.insert(u64_to_str(pos), h_idx)
-                if !headings_by_text.contains_str(text) {
-                    headings_by_text.insert(text.clone(), h_idx)
+                if used_ids_map is .Some(_) {
+                    if std.mem.take(mut used_ids_map) is .Some(map) {
+                        map.insert(id_auto.clone(), true)
+                        used_ids_map = .Some(move map)
+                    }
+                }
+                if headings_by_text is .Some(_) {
+                    if std.mem.take(mut headings_by_text) is .Some(map) {
+                        if !map.contains_str(text) {
+                            map.insert(text.clone(), h_idx)
+                        }
+                        headings_by_text = .Some(move map)
+                    }
                 }
                 headings.push(HeadingRecord {
                     location: pos,
@@ -217,6 +353,20 @@ priv fn run_pre_pass(src: str, blocks: Vec<BlockEvent>, opts: ParseOptions) -> P
                     text,
                     id_override,
                 })
+                if h_idx == 16u64 {
+                    let umap: std.SecureMap<str, bool> = new_secure_map()
+                    let tmap: std.SecureMap<str, u64> = new_secure_map()
+                    let k: u64 = 0u64
+                    while k < headings.len() {
+                        umap.insert(headings[k].id_auto.clone(), true)
+                        if !tmap.contains_str(headings[k].text) {
+                            tmap.insert(headings[k].text.clone(), k)
+                        }
+                        k = k + 1u64
+                    }
+                    used_ids_map = .Some(umap)
+                    headings_by_text = .Some(tmap)
+                }
                 continue
             },
             .Atom { atom: .Attributes } => {
@@ -224,13 +374,15 @@ priv fn run_pre_pass(src: str, blocks: Vec<BlockEvent>, opts: ParseOptions) -> P
             },
             .Enter { .. } | .Exit { node: .Container { cont: .Section { .. } } } => {},
             _ => {
-                attr_prev.clear()
+                if !attr_prev.is_empty() {
+                    attr_prev.clear()
+                }
             },
         }
-        i += 1u64
+        i = i + 1u64
     }
 
-    PrePass { link_defs, headings_by_loc, headings_by_text, headings }
+    PrePass { link_def_list, link_defs_map, headings_by_text, headings }
 }
 
 priv fn parse_attr_spans(src: str, spans: Vec<Span>) -> Attributes {
@@ -246,16 +398,24 @@ priv fn parse_attr_spans(src: str, spans: Vec<Span>) -> Attributes {
     attrs
 }
 
-priv fn append_heading_id_chars(mut id_buf: std.bytes.Bytes, seg: str, last_ws_in: bool) -> bool {
+@overflow(wrap)
+priv fn append_heading_id_bytes(
+    mut id_buf: std.text.Builder,
+    src: str,
+    sb: [u8],
+    start: u64,
+    end: u64,
+    last_ws_in: bool,
+) -> bool {
     let last_ws: bool = last_ws_in
-    let len: u64 = seg.len()
-    let pos: u64 = 0u64
-    while pos < len {
-        let b: u8 = seg.byte(pos)
+    let lim: u64 = if end <= sb.len() { end } else { sb.len() }
+    let pos: u64 = start
+    while pos < lim {
+        let b: u8 = sb[pos]
         if b < 128u8 {
             if is_ascii_ws(b) {
-                while pos < len && is_ascii_ws(seg.byte(pos)) {
-                    pos += 1u64
+                while pos < lim && is_ascii_ws(sb[pos]) {
+                    pos = pos + 1u64
                 }
                 if !last_ws {
                     last_ws = true
@@ -264,20 +424,16 @@ priv fn append_heading_id_chars(mut id_buf: std.bytes.Bytes, seg: str, last_ws_i
             } else if !is_ascii_punct(b) || b == 45u8 || b == 95u8 {
                 id_buf.push_byte(b)
                 last_ws = false
-                pos += 1u64
+                pos = pos + 1u64
             } else {
-                pos += 1u64
+                pos = pos + 1u64
             }
         } else {
             // Preserve multi-byte UTF-8 character intact.
-            let decoded: std.text.Decoded = std.text.decode_char(seg, pos)
+            let decoded: std.text.Decoded = std.text.decode_char(src, pos)
             let step: u64 = if decoded.len > 0u64 { decoded.len } else { 1u64 }
-            let end_c: u64 = if pos + step <= len { pos + step } else { len }
-            let k: u64 = pos
-            while k < end_c {
-                id_buf.push_byte(seg.byte(k))
-                k += 1u64
-            }
+            let end_c: u64 = if pos + step <= lim { pos + step } else { lim }
+            id_buf.push_str(src[pos..end_c])
             last_ws = false
             pos = end_c
         }
@@ -289,10 +445,14 @@ priv fn append_heading_id_chars(mut id_buf: std.bytes.Bytes, seg: str, last_ws_i
 // Combined block + inline event stream generator (faithful to `jotdown::Parser`)
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
-    let blocks: Vec<BlockEvent> = parse_blocks(src, opts)
-    let pp: PrePass = run_pre_pass(src, blocks, opts)
-    let out: Vec<Event> = Vec.with_capacity(blocks.len() * 2u64)
+    let sb: [u8] = src
+    let slen: u64 = sb.len()
+    let blocks: Vec<BlockEvent> = parse_blocks_bytes(sb, opts)
+    let eng: InlineEngine = inline_engine_new(opts.smart_punctuation, opts.max_depth)
+    let pp: PrePass = run_pre_pass(src, sb, blocks, mut eng)
+    let out: Vec<Event> = Vec.with_capacity<Event>(blocks.len() * 4u64 + 32u64)
 
     let has_block_attrs: bool = false
     let block_attrs: Attributes = Attributes.new()
@@ -307,7 +467,7 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
         let ev_span: Span = blocks[i].span
         match ev_kind {
             .Stale => {
-                i += 1u64
+                i = i + 1u64
             },
             .Atom { atom } => {
                 match atom {
@@ -346,11 +506,12 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
                         }
                     },
                 }
-                i += 1u64
+                i = i + 1u64
             },
             .Enter { node } => {
                 let cont: Container = block_node_to_container(
                     src,
+                    sb,
                     node,
                     pp,
                     true,
@@ -365,7 +526,7 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
                     Attributes.new()
                 }
                 out.push(.Start { container: cont, attrs, span: ev_span })
-                i += 1u64
+                i = i + 1u64
             },
             .Exit { node } => {
                 if has_block_attrs {
@@ -377,6 +538,7 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
                 }
                 let cont: Container = block_node_to_container(
                     src,
+                    sb,
                     node,
                     pp,
                     false,
@@ -384,27 +546,61 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
                     mut verbatim,
                 )
                 out.push(.End { container: cont, span: ev_span })
-                i += 1u64
+                i = i + 1u64
             },
             .Inline => {
                 if verbatim {
                     if !ev_span.is_empty() {
                         out.push(.Str { text: src[ev_span.start..ev_span.end].clone(), span: ev_span })
                     }
-                    i += 1u64
+                    i = i + 1u64
                 } else {
-                    let line_spans: Vec<Span> = []
+                    eng.lines.clear()
                     while i < n && blocks[i].kind is .Inline {
-                        line_spans.push(blocks[i].span)
-                        i += 1u64
+                        eng.lines.push(blocks[i].span)
+                        i = i + 1u64
                     }
-                    let inl_out: InlineParseOutput = parse_inline_lines(
-                        src,
-                        move line_spans,
-                        opts.smart_punctuation,
-                        opts.max_depth,
-                    )
-                    emit_inline_events(src, inl_out, pp, mut out)
+                    // Plain-text fast path (1 or more lines containing zero inline markup/punctuation):
+                    // bypasses InlineEngine, InlineLexer, finalize, and emit completely!
+                    let line_n: u64 = eng.lines.len()
+                    let all_plain: bool = line_n > 0u64
+                    let lk: u64 = 0u64
+                    while all_plain && lk < line_n {
+                        let sp: Span = eng.lines[lk]
+                        let lim: u64 = if sp.end <= slen { sp.end } else { slen }
+                        let has_nl: bool = sp.start < lim && sb[lim - 1u64] == 10u8
+                        if lk + 1u64 < line_n && !has_nl {
+                            all_plain = false
+                        } else {
+                            let tend: u64 = if has_nl { lim - 1u64 } else { lim }
+                            if !is_plain_inline_bytes(sb, sp.start, tend) {
+                                all_plain = false
+                            }
+                        }
+                        lk = lk + 1u64
+                    }
+                    if all_plain {
+                        let ek: u64 = 0u64
+                        while ek < line_n {
+                            let sp: Span = eng.lines[ek]
+                            let lim: u64 = if sp.end <= slen { sp.end } else { slen }
+                            let has_nl: bool = sp.start < lim && sb[lim - 1u64] == 10u8
+                            let tend: u64 = if has_nl { lim - 1u64 } else { lim }
+                            if sp.start < tend {
+                                out.push(.Str {
+                                    text: src[sp.start..tend].clone(),
+                                    span: Span.new(sp.start, tend),
+                                })
+                            }
+                            if has_nl {
+                                out.push(.Softbreak { span: Span.new(tend, lim) })
+                            }
+                            ek = ek + 1u64
+                        }
+                    } else {
+                        inline_engine_parse_current_lines(mut eng, src, sb)
+                        finalize_and_emit_inline_events(src, sb, eng.events.view_of(), mut eng.store_attrs, eng.store_strs, pp, mut out)
+                    }
                 }
             },
         }
@@ -420,6 +616,7 @@ priv fn parse_events_normalized(src: str, opts: ParseOptions) -> Vec<Event> {
 
 priv fn block_node_to_container(
     src: str,
+    sb: [u8],
     node: BlockNodeKind,
     pp: PrePass,
     enter: bool,
@@ -436,7 +633,7 @@ priv fn block_node_to_container(
             .DescriptionTerm => .DescriptionTerm,
             .CodeBlock { lang_start, lang_end } => {
                 verbatim = enter
-                if lang_start < lang_end && src.byte(lang_start) == 61u8 {
+                if lang_start < lang_end && lang_start < sb.len() && sb[lang_start] == 61u8 {
                     .RawBlock { format: src[(lang_start + 1u64)..lang_end].clone() }
                 } else {
                     .CodeBlock { language: src[lang_start..lang_end].clone() }
@@ -464,8 +661,8 @@ priv fn block_node_to_container(
                     kind: .Task { bullet: bullet_from_byte(bullet_byte) },
                     tight,
                 },
-                .Ordered { num, style } => .List {
-                    kind: .Ordered { numbering: num.numbering, style, start: num.value },
+                .Ordered { numbering, style, value } => .List {
+                    kind: .Ordered { numbering, style, start: value },
                     tight,
                 },
             },
@@ -489,149 +686,301 @@ priv fn block_node_to_container(
     }
 }
 
-priv fn emit_inline_events(src: str, inl: InlineParseOutput, pp: PrePass, mut out: Vec<Event>) {
+/// Single-pass finalizer + emitter: drops placeholders, merges contiguous `.Str` spans,
+/// applies word-level attributes (`word{.cls}`), and translates directly to `Event` in `out`
+/// without allocating or traversing an intermediate finalized `Vec<InlineEvent>`.
+@overflow(wrap)
+priv fn finalize_and_emit_inline_events(
+    src: str,
+    sb: [u8],
+    evs: [InlineEvent],
+    mut store_attrs: Vec<Attributes>,
+    store_strs: Vec<str>,
+    pp: PrePass,
+    mut out: Vec<Event>,
+) {
     let i: u64 = 0u64
-    let n: u64 = inl.events.len()
+    let n: u64 = evs.len()
+    let slen: u64 = sb.len()
     while i < n {
-        let pending_attrs: Attributes = Attributes.new()
-        let cur: InlineEvent = inl.events[i]
-        if cur.kind is .Attributes { attrs_idx, .. } {
-            pending_attrs = inl.store_attrs[attrs_idx].clone()
-            i += 1u64
-            if i >= n {
-                out.push(.Attributes { attrs: pending_attrs, span: cur.span })
-                break
-            }
-            cur = inl.events[i]
-        }
-
+        let cur: InlineEvent = evs[i]
         match cur.kind {
-            .Enter { cont } => {
-                let resolved: (Container, Attributes) = resolve_inline_container(
-                    src,
-                    cont,
-                    inl.store_strs,
-                    pp,
-                    true,
-                    pending_attrs,
-                )
-                out.push(.Start { container: resolved.0, attrs: resolved.1, span: cur.span })
-            },
-            .Exit { cont } => {
-                let resolved: (Container, Attributes) = resolve_inline_container(
-                    src,
-                    cont,
-                    inl.store_strs,
-                    pp,
-                    false,
-                    Attributes.new(),
-                )
-                out.push(.End { container: resolved.0, span: cur.span })
-            },
-            .Atom { atom } => {
-                match atom {
-                    .FootnoteReference { label_start, label_end } => {
-                        out.push(.FootnoteReference {
-                            label: src[label_start..label_end].clone(),
-                            span: cur.span,
-                        })
-                    },
-                    .Symbol { name_start, name_end } => {
-                        out.push(.Symbol {
-                            name: src[name_start..name_end].clone(),
-                            span: cur.span,
-                        })
-                    },
-                    .Quote { ty: .Single, left: true } => out.push(.LeftSingleQuote { span: cur.span }),
-                    .Quote { ty: .Single, left: false } => out.push(.RightSingleQuote { span: cur.span }),
-                    .Quote { ty: .Double, left: true } => out.push(.LeftDoubleQuote { span: cur.span }),
-                    .Quote { ty: .Double, left: false } => out.push(.RightDoubleQuote { span: cur.span }),
-                    .Ellipsis => out.push(.Ellipsis { span: cur.span }),
-                    .EnDash => out.push(.EnDash { span: cur.span }),
-                    .EmDash => out.push(.EmDash { span: cur.span }),
-                    .Nbsp => out.push(.NonBreakingSpace { span: cur.span }),
-                    .Softbreak => out.push(.Softbreak { span: cur.span }),
-                    .Hardbreak => out.push(.Hardbreak { span: cur.span }),
-                    .Escape => out.push(.Escape { span: cur.span }),
-                }
-            },
-            .Empty => {
-                if !pending_attrs.is_empty() {
-                    out.push(.Attributes { attrs: pending_attrs, span: cur.span })
-                }
+            .Placeholder => {
+                i = i + 1u64
             },
             .Str => {
-                out.push(.Str { text: src[cur.span.start..cur.span.end].clone(), span: cur.span })
+                let next_is_word_attr: bool = i + 1u64 < n && match evs[i + 1u64].kind {
+                    .Attributes { container: false, .. } => true,
+                    _ => false,
+                }
+                if cur.span.is_empty() && !next_is_word_attr {
+                    i = i + 1u64
+                    continue
+                }
+                // Merge contiguous Str and Placeholder events.
+                let sp: Span = cur.span
+                i = i + 1u64
+                while i < n {
+                    let nxt: InlineEvent = evs[i]
+                    if (nxt.kind is .Str | .Placeholder) && sp.end == nxt.span.start {
+                        sp.end = nxt.span.end
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+                // Check if followed by word attributes (`container == false`).
+                if i < n && evs[i].kind is .Attributes { container: false, attrs_idx } {
+                    let attr_span: Span = evs[i].span
+                    let word_attrs: Attributes = std.mem.take(mut store_attrs[attrs_idx])
+                    // Find last ASCII whitespace inside `sp`.
+                    let last_ws: Option<u64> = .None
+                    let scan: u64 = if sp.end <= slen { sp.end } else { slen }
+                    while scan > sp.start {
+                        scan = scan - 1u64
+                        if is_ascii_ws(sb[scan]) {
+                            last_ws = .Some(scan)
+                            break
+                        }
+                    }
+                    let word_sp: Span = match last_ws {
+                        .Some(ws_pos) => {
+                            let ws_after: u64 = ws_pos + 1u64
+                            if sp.start < ws_after {
+                                out.push(.Str {
+                                    text: src[sp.start..ws_after].clone(),
+                                    span: Span.new(sp.start, ws_after),
+                                })
+                            }
+                            Span.new(ws_after, sp.end)
+                        },
+                        .None => sp,
+                    }
+                    i = i + 1u64 // consume attr_ev
+                    if !word_sp.is_empty() {
+                        out.push(.Start {
+                            container: .Span,
+                            attrs: word_attrs,
+                            span: Span.new(word_sp.start, word_sp.start),
+                        })
+                        out.push(.Str { text: src[word_sp.start..word_sp.end].clone(), span: word_sp })
+                        out.push(.End { container: .Span, span: attr_span })
+                        if i < n && evs[i].kind is .Empty {
+                            i = i + 1u64 // drop dummy Empty
+                        }
+                    } else {
+                        // Dangling attributes after whitespace: emit Attributes + skip Empty if present.
+                        if !word_attrs.is_empty() {
+                            out.push(.Attributes { attrs: word_attrs, span: attr_span })
+                        }
+                        if i < n && evs[i].kind is .Empty {
+                            i = i + 1u64
+                        }
+                    }
+                } else if !sp.is_empty() {
+                    out.push(.Str { text: src[sp.start..sp.end].clone(), span: sp })
+                }
             },
-            .Attributes { .. } | .Placeholder => {},
+            .Attributes { attrs_idx, .. } => {
+                let pending_attrs: Attributes = std.mem.take(mut store_attrs[attrs_idx])
+                let attr_span: Span = cur.span
+                i = i + 1u64
+                // Skip any intervening Placeholders before the target event.
+                while i < n && evs[i].kind is .Placeholder {
+                    i = i + 1u64
+                }
+                if i >= n {
+                    out.push(.Attributes { attrs: pending_attrs, span: attr_span })
+                    break
+                }
+                let tgt: InlineEvent = evs[i]
+                match tgt.kind {
+                    .Enter { cont } => {
+                        emit_inline_enter(src, sb, cont, store_strs, pp, move pending_attrs, tgt.span, mut out)
+                        i = i + 1u64
+                    },
+                    .Empty => {
+                        if !pending_attrs.is_empty() {
+                            out.push(.Attributes { attrs: pending_attrs, span: tgt.span })
+                        }
+                        i = i + 1u64
+                    },
+                    .Exit { cont } => {
+                        emit_inline_exit(src, sb, cont, store_strs, pp, tgt.span, mut out)
+                        i = i + 1u64
+                    },
+                    .Atom { atom } => {
+                        emit_inline_atom(src, atom, tgt.span, mut out)
+                        i = i + 1u64
+                    },
+                    .Str => {
+                        // Rare: Attributes immediately before Str (without Empty) — emit Str directly.
+                        if !tgt.span.is_empty() {
+                            out.push(.Str { text: src[tgt.span.start..tgt.span.end].clone(), span: tgt.span })
+                        }
+                        i = i + 1u64
+                    },
+                    .Attributes { .. } | .Placeholder => {
+                        i = i + 1u64
+                    },
+                }
+            },
+            .Enter { cont } => {
+                emit_inline_enter(src, sb, cont, store_strs, pp, Attributes.new(), cur.span, mut out)
+                i = i + 1u64
+            },
+            .Exit { cont } => {
+                emit_inline_exit(src, sb, cont, store_strs, pp, cur.span, mut out)
+                i = i + 1u64
+            },
+            .Atom { atom } => {
+                emit_inline_atom(src, atom, cur.span, mut out)
+                i = i + 1u64
+            },
+            .Empty => {
+                i = i + 1u64
+            },
         }
-        i += 1u64
     }
 }
 
-priv fn resolve_inline_container(
+@inline(always)
+priv fn emit_inline_atom(src: str, atom: InlineAtom, span: Span, mut out: Vec<Event>) {
+    match atom {
+        .Softbreak => out.push(.Softbreak { span }),
+        .Escape => out.push(.Escape { span }),
+        .Quote { ty: .Double, left: true } => out.push(.LeftDoubleQuote { span }),
+        .Quote { ty: .Double, left: false } => out.push(.RightDoubleQuote { span }),
+        .Quote { ty: .Single, left: true } => out.push(.LeftSingleQuote { span }),
+        .Quote { ty: .Single, left: false } => out.push(.RightSingleQuote { span }),
+        .EnDash => out.push(.EnDash { span }),
+        .EmDash => out.push(.EmDash { span }),
+        .Ellipsis => out.push(.Ellipsis { span }),
+        .Nbsp => out.push(.NonBreakingSpace { span }),
+        .Hardbreak => out.push(.Hardbreak { span }),
+        .FootnoteReference { label_start, label_end } => {
+            out.push(.FootnoteReference { label: src[label_start..label_end].clone(), span })
+        },
+        .Symbol { name_start, name_end } => {
+            out.push(.Symbol { name: src[name_start..name_end].clone(), span })
+        },
+    }
+}
+
+@inline
+priv fn emit_inline_enter(
     src: str,
+    sb: [u8],
+    cont: InlineContainer,
+    store_strs: Vec<str>,
+    pp: PrePass,
+    move attrs: Attributes,
+    span: Span,
+    mut out: Vec<Event>,
+) {
+    match cont {
+        .Emphasis => out.push(.Start { container: .Emphasis, attrs, span }),
+        .Strong => out.push(.Start { container: .Strong, attrs, span }),
+        .Verbatim => out.push(.Start { container: .Verbatim, attrs, span }),
+        .Span => out.push(.Start { container: .Span, attrs, span }),
+        .Mark => out.push(.Start { container: .Mark, attrs, span }),
+        .Insert => out.push(.Start { container: .Insert, attrs, span }),
+        .Delete => out.push(.Start { container: .Delete, attrs, span }),
+        .Subscript => out.push(.Start { container: .Subscript, attrs, span }),
+        .Superscript => out.push(.Start { container: .Superscript, attrs, span }),
+        .InlineMath => out.push(.Start { container: .Math { display: false }, attrs, span }),
+        .DisplayMath => out.push(.Start { container: .Math { display: true }, attrs, span }),
+        _ => emit_inline_complex(src, sb, cont, store_strs, pp, true, move attrs, span, mut out),
+    }
+}
+
+@inline
+priv fn emit_inline_exit(
+    src: str,
+    sb: [u8],
+    cont: InlineContainer,
+    store_strs: Vec<str>,
+    pp: PrePass,
+    span: Span,
+    mut out: Vec<Event>,
+) {
+    match cont {
+        .Emphasis => out.push(.End { container: .Emphasis, span }),
+        .Strong => out.push(.End { container: .Strong, span }),
+        .Verbatim => out.push(.End { container: .Verbatim, span }),
+        .Span => out.push(.End { container: .Span, span }),
+        .Mark => out.push(.End { container: .Mark, span }),
+        .Insert => out.push(.End { container: .Insert, span }),
+        .Delete => out.push(.End { container: .Delete, span }),
+        .Subscript => out.push(.End { container: .Subscript, span }),
+        .Superscript => out.push(.End { container: .Superscript, span }),
+        .InlineMath => out.push(.End { container: .Math { display: false }, span }),
+        .DisplayMath => out.push(.End { container: .Math { display: true }, span }),
+        _ => emit_inline_complex(src, sb, cont, store_strs, pp, false, Attributes.new(), span, mut out),
+    }
+}
+
+@overflow(wrap)
+priv fn emit_inline_complex(
+    src: str,
+    sb: [u8],
     cont: InlineContainer,
     store_strs: Vec<str>,
     pp: PrePass,
     enter: bool,
-    attrs_in: Attributes,
-) -> (Container, Attributes) {
-    let attrs: Attributes = attrs_in.clone()
-    match cont {
-        .Span => (.Span, attrs),
-        .Verbatim => (.Verbatim, attrs),
-        .InlineMath => (.Math { display: false }, attrs),
-        .DisplayMath => (.Math { display: true }, attrs),
-        .RawFormat { fmt_start, fmt_end } => {
-            (.RawInline { format: src[fmt_start..fmt_end].clone() }, attrs)
-        },
-        .Subscript => (.Subscript, attrs),
-        .Superscript => (.Superscript, attrs),
-        .Insert => (.Insert, attrs),
-        .Delete => (.Delete, attrs),
-        .Emphasis => (.Emphasis, attrs),
-        .Strong => (.Strong, attrs),
-        .Mark => (.Mark, attrs),
+    move attrs_in: Attributes,
+    span: Span,
+    mut out: Vec<Event>,
+) {
+    let attrs: Attributes = attrs_in
+    let container: Container = match cont {
+        .RawFormat { fmt_start, fmt_end } => .RawInline { format: src[fmt_start..fmt_end].clone() },
         .InlineLink { str_idx } => {
-            (.Link { destination: store_strs[str_idx].clone(), kind: .Span { kind: .Inline } }, attrs)
+            .Link { destination: store_strs[str_idx].clone(), kind: .Span { kind: .Inline } }
         },
         .InlineImage { str_idx } => {
-            (.Image { source: store_strs[str_idx].clone(), kind: .Inline }, attrs)
+            .Image { source: store_strs[str_idx].clone(), kind: .Inline }
         },
         .ReferenceLink { str_idx } | .ReferenceImage { str_idx } => {
-            let label: str = store_strs[str_idx].clone()
-            let dst: str = label.clone()
+            let dst: str = ""
             let link_kind: SpanLinkType = .Unresolved
 
-            if pp.link_defs.get_view_str(label) is .Some(def_rec) {
-                dst = def_rec.url.clone()
+            if pp.find_link_def_idx(store_strs[str_idx]) is .Some(d_idx) {
+                dst = pp.link_def_list[d_idx].url.clone()
                 link_kind = .Reference
-                if enter && !def_rec.attrs.is_empty() {
-                    let merged: Attributes = def_rec.attrs.clone()
+                if enter && !pp.link_def_list[d_idx].attrs.is_empty() {
+                    let merged: Attributes = pp.link_def_list[d_idx].attrs.clone()
                     merged.extend_from(attrs)
                     attrs = merged
                 }
-            } else if pp.heading_id_by_label(label) is .Some(hid) {
-                let h_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hid.len() + 1u64)
+            } else if pp.heading_id_by_label(store_strs[str_idx]) is .Some(hid) {
+                let h_buf: std.text.Builder = std.text.Builder.with_capacity(hid.len() + 1u64)
                 h_buf.push_byte(35u8) // '#'
                 h_buf.push_str(hid)
-                dst = bytes_to_str(move h_buf)
+                dst = h_buf.finish()
                 link_kind = .Reference
+            } else {
+                dst = store_strs[str_idx].clone()
             }
 
             if cont is .ReferenceLink { .. } {
-                (.Link { destination: dst, kind: .Span { kind: link_kind } }, attrs)
+                .Link { destination: dst, kind: .Span { kind: link_kind } }
             } else {
-                (.Image { source: dst, kind: link_kind }, attrs)
+                .Image { source: dst, kind: link_kind }
             }
         },
         .Autolink { url_start, url_end } => {
-            let url: str = src[url_start..url_end].clone()
-            let is_email: bool = url.contains("@")
+            let lim: u64 = if url_end <= sb.len() { url_end } else { sb.len() }
+            let is_email: bool = std.bytes.find_byte(sb, url_start, lim, 64u8) < lim
             let lt: LinkType = if is_email { .Email } else { .AutoLink }
-            (.Link { destination: url, kind: lt }, attrs)
+            .Link { destination: src[url_start..url_end].clone(), kind: lt }
         },
+        _ => .Span,
+    }
+    if enter {
+        out.push(.Start { container, attrs, span })
+    } else {
+        out.push(.End { container, span })
     }
 }
 

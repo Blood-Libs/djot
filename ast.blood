@@ -12,16 +12,19 @@ pub struct Span {
 }
 
 /// Creates a [[Span]] covering `[start, end)`.
+@inline(always)
 pub fn Span.new(start: u64, end: u64) -> Span {
     Span { start, end }
 }
 
 /// Length in bytes of `s`.
+@inline(always)
 pub fn Span.len(s: Span) -> u64 {
     if s.end >= s.start { s.end - s.start } else { 0u64 }
 }
 
 /// Returns `true` if `s` has zero length.
+@inline(always)
 pub fn Span.is_empty(s: Span) -> bool {
     s.end <= s.start
 }
@@ -161,6 +164,7 @@ pub enum Container {
 }
 
 /// Returns `true` if `c` is a block-level container or leaf block.
+@inline(always)
 pub fn Container.is_block(c: Container) -> bool {
     match c {
         .Section { .. }
@@ -187,6 +191,7 @@ pub fn Container.is_block(c: Container) -> bool {
 }
 
 /// Returns `true` if `c` is a block container that holds child blocks.
+@inline(always)
 pub fn Container.is_block_container(c: Container) -> bool {
     match c {
         .Section { .. }
@@ -353,20 +358,23 @@ pub struct Document {
 }
 
 /// Parses an ordered list marker value according to its [[OrderedListNumbering]].
-priv fn parse_ordered_number(numbering: OrderedListNumbering, src: str, start: u64, end: u64) -> u64 {
+@overflow(wrap)
+priv fn parse_ordered_number_bytes(numbering: OrderedListNumbering, sb: [u8], start: u64, end: u64) -> u64 {
+    let slen: u64 = sb.len()
+    let lim: u64 = if end <= slen { end } else { slen }
     match numbering {
         .Decimal => {
             let acc: u64 = 0u64
             let i: u64 = start
-            while i < end {
-                let d: u64 = (src.byte(i) - 48u8).to_u64()
+            while i < lim {
+                let d: u64 = (sb[i] - 48u8).to_u64()
                 // Guard against overflow on pathological long digit strings.
                 if acc <= (std.u64.MAX - d) / 10u64 {
                     acc = acc * 10u64 + d
                 } else {
                     return std.u64.MAX
                 }
-                i += 1u64
+                i = i + 1u64
             }
             acc
         },
@@ -374,31 +382,31 @@ priv fn parse_ordered_number(numbering: OrderedListNumbering, src: str, start: u
             let base: u8 = if numbering is .AlphaLower { 97u8 } else { 65u8 }
             let weight: u64 = 1u64
             let sum: u64 = 0u64
-            let i: u64 = end
+            let i: u64 = lim
             while i > start {
-                i -= 1u64
-                let b: u8 = src.byte(i)
+                i = i - 1u64
+                let b: u8 = sb[i]
                 let digit: u64 = (b - base + 1u8).to_u64()
-                sum += weight * digit
-                weight *= 26u64
+                sum = sum + weight * digit
+                weight = weight * 26u64
             }
             sum
         },
         .RomanLower | .RomanUpper => {
             let prev: u64 = 0u64
             let sum: u64 = 0u64
-            let i: u64 = end
+            let i: u64 = lim
             while i > start {
-                i -= 1u64
-                let v: u64 = roman_digit_value(src.byte(i))
+                i = i - 1u64
+                let v: u64 = roman_digit_value(sb[i])
                 if v < prev {
                     if sum >= v {
-                        sum -= v
+                        sum = sum - v
                     } else {
                         sum = 0u64
                     }
                 } else {
-                    sum += v
+                    sum = sum + v
                 }
                 prev = v
             }
@@ -407,6 +415,7 @@ priv fn parse_ordered_number(numbering: OrderedListNumbering, src: str, start: u
     }
 }
 
+@inline(always)
 priv fn roman_digit_value(b: u8) -> u64 {
     match b {
         105u8 | 73u8 => 1u64,   // i / I
@@ -420,6 +429,7 @@ priv fn roman_digit_value(b: u8) -> u64 {
     }
 }
 
+@inline(always)
 priv fn bullet_from_byte(b: u8) -> ListBulletType {
     match b {
         42u8 => .Star,

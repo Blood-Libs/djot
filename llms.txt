@@ -1,0 +1,27 @@
+# djot (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Djot markup language parser, AST, attributes/footnotes/tables/smart punctuation, and HTML5 renderer
+
+- Version: v0.2.0
+- Package name: djot
+- Install: `blood pkg add github:Blood-Libs/djot@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/djot
+- Docs: https://blood-libs.github.io/djot/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.991 ms vs Rust 1.639 ms (1.65x Rust/Blood)
+- WASM32: Blood 1.467 ms vs Rust 2.183 ms
+- Native ELF: Blood 345.5 KiB vs Rust 453.0 KiB (-24%)
+- Peak RSS: Blood 2204 KiB vs Rust 2264 KiB (-3%)
+
+## Modules (6 source files, 8612 LOC, 18 pub fn)
+- `ast.blood` (439 LOC, 0 pub fn, 21 pub types)
+- `attr.blood` (770 LOC, 4 pub fn, 5 pub types)
+- `block.blood` (1752 LOC, 0 pub fn, 0 pub types)
+- `djot.blood` (1963 LOC, 6 pub fn, 0 pub types)
+- `html.blood` (1528 LOC, 8 pub fn, 1 pub types)
+- `inline.blood` (1443 LOC, 0 pub fn, 0 pub types)
